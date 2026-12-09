@@ -546,6 +546,7 @@ def doctor(
             "OpenDataLoader",
             r"pip install pdfmux\[opendataloader]",
         ),
+        ("awazira-pdf", "awazira_pdf", "Awazira.PDF", r"pip install pdfmux\[awazira]"),
         ("docling", "docling.document_converter", "Docling", r"pip install pdfmux\[tables]"),
         ("rapidocr", "rapidocr", "RapidOCR", r"pip install pdfmux\[ocr]"),
         ("surya-ocr", "surya.recognition", "Surya OCR", r"pip install pdfmux\[ocr-heavy]"),

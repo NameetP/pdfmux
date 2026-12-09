@@ -80,6 +80,7 @@ serve = ["mcp>=2.0.0", "uvicorn>=0.30.0"]
 remote = ["starlette>=0.37.0", "uvicorn>=0.30.0", "httpx>=0.27.0", "openpyxl>=3.1.0"]
 tables = ["docling>=2.0.0"]
 opendataloader = ["opendataloader-pdf>=2.0.0"]
+awazira = ["awazira-pdf>=1.0.0"]
 ocr = ["rapidocr>=3.0.0", "onnxruntime>=1.19.0"]
 ocr-heavy = ["surya-ocr>=0.6.0"]
 marker = ["marker-pdf>=1.0.0"]
@@ -92,7 +93,7 @@ llm-all = ["pdfmux[llm,llm-claude,llm-openai,llm-ollama,llm-mistral]"]
 langchain = ["langchain-core>=0.2.0"]
 llamaindex = ["llama-index-core>=0.10.0"]
 watch = ["watchdog>=3.0.0"]
-all = ["pdfmux[serve,tables,ocr,opendataloader,marker,llm-all,langchain,llamaindex,watch]"]
+all = ["pdfmux[serve,tables,ocr,opendataloader,awazira,marker,llm-all,langchain,llamaindex,watch]"]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
