@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — security: close the last resource-guard gap in two MCP tools
+
+Follow-up to GHSA-332c-cq58-rx3x. That fix gave every PDF entry point the size and page caps and put the triage tools (`get_pdf_metadata`, `analyze_pdf`) under the hard extraction timeout, but two MCP tools still read a PDF without a deadline.
+
+### Fixed
+
+- **`extract_streaming` had no hard timeout.** It enforced the size/page caps (via `process_streaming`) but ran the per-page extraction unbounded, so a small, under-limit but pathological PDF could wedge it indefinitely. The extraction now runs under the same `EXTRACTION_TIMEOUT_S` deadline `process()` applies, with the size/page gate kept in-process ahead of the walk.
+- **`verify_extraction` read the source PDF unbounded.** The verifier re-derives the source document's per-page text with pdfmux's own audit pass (walks every page); that read had the caps but no timeout. The source read now runs under `EXTRACTION_TIMEOUT_S` and its result is handed to the verifier so the document is not re-read, closing the same DoS vector on both the external-text and self-audit branches.
+- Regression tests added for both (`tests/test_resource_limits.py`), mirroring the existing `test_triage_runs_under_hard_timeout`.
+
+
 ## Unreleased — scanned tables: rows and columns rebuilt from OCR box positions
 
 Follow-up from the same medical-archive field report, retested on 1.9.0: `table_cell` never fired on real scans, and `8:02` for `8.02` still passed.

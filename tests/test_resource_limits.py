@@ -199,6 +199,44 @@ class TestMcpTriageToolsAreBounded:
                 mcp_mod.get_pdf_metadata(str(three_page_pdf))
             assert time.perf_counter() - t0 < 4
 
+    def test_extract_streaming_runs_under_hard_timeout(
+        self, three_page_pdf: Path, monkeypatch
+    ) -> None:
+        """A wedged streaming extraction must return control at the deadline."""
+        import pdfmux.mcp_server as mcp_mod
+
+        monkeypatch.setenv("PDFMUX_TIMEOUT_ISOLATION", "thread")  # no pickling of the stub
+
+        def _slow_stream(*_a):
+            time.sleep(5)
+            return []
+
+        monkeypatch.setattr(mcp_mod, "_stream_to_lines", _slow_stream)
+        with patch("pdfmux.pipeline.EXTRACTION_TIMEOUT_S", 1):
+            t0 = time.perf_counter()
+            with pytest.raises(OCRTimeoutError, match="timed out"):
+                mcp_mod.extract_streaming(str(three_page_pdf))
+            assert time.perf_counter() - t0 < 4
+
+    def test_verify_extraction_runs_under_hard_timeout(
+        self, three_page_pdf: Path, monkeypatch
+    ) -> None:
+        """A wedged source read inside verify must return control at the deadline."""
+        import pdfmux.mcp_server as mcp_mod
+
+        monkeypatch.setenv("PDFMUX_TIMEOUT_ISOLATION", "thread")  # no pickling of the stub
+
+        def _slow_source(*_a):
+            time.sleep(5)
+            return {}
+
+        monkeypatch.setattr(mcp_mod, "_source_pages_for", _slow_source)
+        with patch("pdfmux.pipeline.EXTRACTION_TIMEOUT_S", 1):
+            t0 = time.perf_counter()
+            with pytest.raises(OCRTimeoutError, match="timed out"):
+                mcp_mod.verify_extraction(str(three_page_pdf), extracted_text="some external text")
+            assert time.perf_counter() - t0 < 4
+
     def test_normal_pdf_still_works(self, three_page_pdf: Path) -> None:
         """Default limits and the default (process) isolation backend: real results."""
         import json

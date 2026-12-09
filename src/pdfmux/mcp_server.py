@@ -84,6 +84,32 @@ def _classify_and_audit(path: str):
     return classify(path), audit_document(path)
 
 
+def _stream_to_lines(path: str, quality: str) -> list[str]:
+    """Materialise the streaming extraction to NDJSON lines.
+
+    extract_streaming skips process(), so it runs this under run_bounded's hard
+    EXTRACTION_TIMEOUT_S deadline (GHSA-332c-cq58-rx3x). Kept at module level so
+    the timeout's forkserver backend can pickle it.
+    """
+    from pdfmux.streaming import process_streaming
+
+    return [
+        json.dumps(ev.to_dict(), ensure_ascii=False)
+        for ev in process_streaming(path, quality=quality)
+    ]
+
+
+def _source_pages_for(path: str) -> dict[int, str]:
+    """pdfmux's own per-page read of the source PDF, used as verify's ground
+    truth. Walks every page, so verify_extraction runs it under run_bounded's
+    hard deadline (GHSA-332c-cq58-rx3x). Module level so it can be pickled."""
+    from pathlib import Path
+
+    from pdfmux.verifier import _source_page_text
+
+    return _source_page_text(Path(path))
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
@@ -303,11 +329,12 @@ def extract_streaming(
     """
     p = _check_path(file_path)
 
-    from pdfmux.streaming import process_streaming
-
-    lines: list[str] = []
-    for ev in process_streaming(str(p), quality=quality):
-        lines.append(json.dumps(ev.to_dict(), ensure_ascii=False))
+    # Streaming skips process(), so it enforces the same three guards itself:
+    # size + page caps in-process (cheap, page-tree only, before the per-page
+    # walk), then the extraction under the hard EXTRACTION_TIMEOUT_S deadline
+    # via run_bounded (GHSA-332c-cq58-rx3x).
+    check_resource_limits(p)
+    lines = run_bounded(_stream_to_lines, str(p), quality)
     return "\n".join(lines)
 
 
@@ -323,6 +350,15 @@ def verify_extraction(
 
     if not p.exists():
         raise ValueError(f"File not found: {file_path}")
+
+    # The verifier re-derives the source PDF's per-page text with pdfmux's own
+    # audit pass, which walks every page — the same DoS vector as the other
+    # triage tools if left unbounded (GHSA-332c-cq58-rx3x). Gate the size/page
+    # caps in-process, then run that source read under the hard
+    # EXTRACTION_TIMEOUT_S deadline and hand the result to the verifier so it
+    # does not re-read the document unbounded.
+    check_resource_limits(p)
+    source_pages = run_bounded(_source_pages_for, str(p))
 
     from pdfmux import verify_extraction as _verify_extraction
 
@@ -340,7 +376,9 @@ def verify_extraction(
         ).text
         fmt_hint = "json"
 
-    manifest = _verify_extraction(str(p), extracted, engine=engine_label, fmt=fmt_hint)
+    manifest = _verify_extraction(
+        str(p), extracted, engine=engine_label, fmt=fmt_hint, source_pages=source_pages
+    )
     manifest_dict = manifest.to_dict()
 
     def _status(page: dict) -> str:
