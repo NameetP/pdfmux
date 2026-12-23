@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — OpenAI provider: default to gpt-6-luna ahead of gpt-4o retirement
+
+OpenAI retires `gpt-4o` and `gpt-4o-mini` from the API on 2027-01-14 and recommends `gpt-6-luna` as the successor (filed as #67).
+
+### Changed
+
+- `OpenAINativeProvider.default_model` is now `gpt-6-luna` (was `gpt-4o`).
+- `supported_models()` adds `gpt-6-luna` (verified pricing: $0.10/$0.50 per MTok in/out, per OpenAI's pricing page, 2026-12-23). `gpt-4o` and `gpt-4o-mini` remain listed and callable via explicit `model=` until their shutdown date — not removed early.
+- `estimate_cost()` now prices against `gpt-6-luna`'s verified $/MTok rate. The per-image token estimate it uses is still gpt-4o's tile-based figure and has not been recalibrated for gpt-6-luna's patch-based vision tokenization — left as a TODO rather than an invented number.
+
 ## Unreleased — security: close the last resource-guard gap in two MCP tools
 
 Follow-up to GHSA-332c-cq58-rx3x. That fix gave every PDF entry point the size and page caps and put the triage tools (`get_pdf_metadata`, `analyze_pdf`) under the hard extraction timeout, but two MCP tools still read a PDF without a deadline.
