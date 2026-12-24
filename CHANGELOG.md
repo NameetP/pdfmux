@@ -1,37 +1,24 @@
 # Changelog
 
-## Unreleased — OpenAI provider: default to gpt-6-luna ahead of gpt-4o retirement
+## 1.10.0 (2026-12-24) — gpt-6-luna default ahead of gpt-4o retirement; scanned-table checks; MCP resource-guard close-out; optional Awazira extractor
 
-OpenAI retires `gpt-4o` and `gpt-4o-mini` from the API on 2027-01-14 and recommends `gpt-6-luna` as the successor (filed as #67).
+Ships the changes that accumulated on `main` after 1.9.0. Headline: OpenAI retires `gpt-4o` and `gpt-4o-mini` from the API on **2027-01-14** and recommends `gpt-6-luna` as the successor, so the OpenAI provider now defaults to `gpt-6-luna`. Any `pip install pdfmux` before this release would have defaulted to a model that stops working on that date (#67, #69).
 
 ### Changed
 
-- `OpenAINativeProvider.default_model` is now `gpt-6-luna` (was `gpt-4o`).
-- `supported_models()` adds `gpt-6-luna` (verified pricing: $0.10/$0.50 per MTok in/out, per OpenAI's pricing page, 2026-12-23). `gpt-4o` and `gpt-4o-mini` remain listed and callable via explicit `model=` until their shutdown date — not removed early.
-- `estimate_cost()` now prices against `gpt-6-luna`'s verified $/MTok rate. The per-image token estimate it uses is still gpt-4o's tile-based figure and has not been recalibrated for gpt-6-luna's patch-based vision tokenization — left as a TODO rather than an invented number.
-
-## Unreleased — security: close the last resource-guard gap in two MCP tools
-
-Follow-up to GHSA-332c-cq58-rx3x. That fix gave every PDF entry point the size and page caps and put the triage tools (`get_pdf_metadata`, `analyze_pdf`) under the hard extraction timeout, but two MCP tools still read a PDF without a deadline.
+- **OpenAI provider defaults to `gpt-6-luna`** (was `gpt-4o`). `supported_models()` adds `gpt-6-luna` (verified pricing: $0.10/$0.50 per MTok in/out, per OpenAI's pricing page, 2026-12-23). `gpt-4o` and `gpt-4o-mini` remain listed and callable via explicit `model=` until their 2027-01-14 shutdown — not removed early. `estimate_cost()` now prices against `gpt-6-luna`'s verified $/MTok rate; the per-image token estimate it uses is still gpt-4o's tile-based figure and has not been recalibrated for gpt-6-luna's patch-based vision tokenization — left as a documented TODO rather than an invented number.
 
 ### Fixed
 
-- **`extract_streaming` had no hard timeout.** It enforced the size/page caps (via `process_streaming`) but ran the per-page extraction unbounded, so a small, under-limit but pathological PDF could wedge it indefinitely. The extraction now runs under the same `EXTRACTION_TIMEOUT_S` deadline `process()` applies, with the size/page gate kept in-process ahead of the walk.
+- **`extract_streaming` had no hard timeout.** It enforced the size/page caps (via `process_streaming`) but ran the per-page extraction unbounded, so a small, under-limit but pathological PDF could wedge it indefinitely. The extraction now runs under the same `EXTRACTION_TIMEOUT_S` deadline `process()` applies, with the size/page gate kept in-process ahead of the walk. (Follow-up to GHSA-332c-cq58-rx3x.)
 - **`verify_extraction` read the source PDF unbounded.** The verifier re-derives the source document's per-page text with pdfmux's own audit pass (walks every page); that read had the caps but no timeout. The source read now runs under `EXTRACTION_TIMEOUT_S` and its result is handed to the verifier so the document is not re-read, closing the same DoS vector on both the external-text and self-audit branches.
-- Regression tests added for both (`tests/test_resource_limits.py`), mirroring the existing `test_triage_runs_under_hard_timeout`.
-
-
-## Unreleased — scanned tables: rows and columns rebuilt from OCR box positions
-
-Follow-up from the same medical-archive field report, retested on 1.9.0: `table_cell` never fired on real scans, and `8:02` for `8.02` still passed.
-
-### Fixed
-
 - **Table checks never ran on scanned pages.** RapidOCR returns one box per run of text, not a table, so 1.9.0 only checked tables that a table extractor or Markdown had already built. Lab reports scanned as images never became tables. Boxes that share a baseline band now form a visual row, and 3+ rows whose boxes line up in 3+ column bands form a scanned table (`find_ocr_tables`). Its cells are checked like any table, and each `table_cell` flag points at the exact cell box: `anchor: {ocr_table, row, col}`, plus that cell's `line_index`, `bbox` and `score`.
 - **A misread number in a columned report was never checked.** In a lab table, "Glucose", "8:02" and "mmol/L" are separate boxes, so the unit check never saw a unit on the value's line. Number checks now also run across each visual row, and the flag names the row's label: `Glucose (fasting): "8:02" may be a decimal point read as a colon`. The text is unchanged.
+- Regression tests added for both MCP resource-guard fixes (`tests/test_resource_limits.py`), mirroring the existing `test_triage_runs_under_hard_timeout`.
 
 ### Added
 
+- **Optional Awazira extractor.** Registers an `awazira` extractor behind the new `pdfmux[awazira]` extra, surfaces it in `pdfmux doctor`, and covers it with tests that skip when `awazira-pdf` is not installed (#66).
 - **Per-cell confidence for scanned tables:** JSON `pages[].ocr_tables` lists each rebuilt table with `header`, `bbox` and a grid of cells (`index`, `text`, `score`, `bbox`, or `null` for an empty cell).
 - Line-level `suspect_number` reasons now start with their label too (`Glucose: "8:02" …`).
 
