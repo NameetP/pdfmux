@@ -259,7 +259,9 @@ class TestReviewCli:
     def test_resolve_and_export_without_manifest(self, tmp_path):
         assert _run("review", "resolve", "a", "-m", str(tmp_path)).exit_code == 2
         result = _run("review", "export", str(tmp_path))
-        assert result.exit_code == 2 and "review scan" in result.output
+        # Rich wraps at the terminal width, and a long tmp path (macOS) pushes the break into
+        # the middle of "review scan". Compare with whitespace collapsed.
+        assert result.exit_code == 2 and "review scan" in " ".join(result.output.split())
 
     def test_export_rejects_bad_options(self, folder):
         path, _ = folder
