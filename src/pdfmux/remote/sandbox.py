@@ -32,8 +32,15 @@ MEMORY_BYTES = 1024 * 1024 * 1024  # 1 GiB
 DOCKER_IMAGE = os.environ.get("PDFMUX_SANDBOX_IMAGE", "pdfmux-sandbox:latest")
 
 
+DOCKER_RUN_FAILED = 125  # `docker run` itself failed (image missing, daemon down); not the job
+
+
 class SandboxError(RuntimeError):
     """The parse failed, timed out or produced no usable output. Message is safe to show."""
+
+
+class SandboxUnavailableError(SandboxError):
+    """The sandbox itself could not start, so no PDF was read. Message is safe to show."""
 
 
 @dataclass
@@ -109,6 +116,12 @@ def run_parse(pdf: Path, max_pages: int = 30, timeout_s: int = DEFAULT_TIMEOUT_S
             proc.returncode,
             stderr_tail,
         )
+        if not process_mode and proc.returncode == DOCKER_RUN_FAILED:
+            # Nothing was parsed: blaming the user's PDF would be wrong, and the caller
+            # (server.SandboxGate) needs to know the sandbox is gone so it can re-probe.
+            raise SandboxUnavailableError(
+                "This tool is temporarily unavailable. Please try again later."
+            )
         raise SandboxError("This PDF couldn't be read.")
     try:
         data = json.loads(proc.stdout.decode("utf-8") or "{}")
@@ -121,17 +134,14 @@ def run_parse(pdf: Path, max_pages: int = 30, timeout_s: int = DEFAULT_TIMEOUT_S
     return SandboxResult(data=data)
 
 
-def assert_sandbox_ready() -> None:
-    """Fail loudly at boot, not silently per-request.
+def sandbox_status() -> str | None:
+    """Probe the sandbox. ``None`` when it can run a parse, otherwise the reason it can't.
 
-    The 2026-10-07 outage: ``PDFMUX_SANDBOX=docker`` but ``pdfmux-sandbox:latest`` was never
-    built on the box, so every call's ``docker run`` exited non-zero and (before the
-    returncode check above existed) was laundered into an empty-but-valid result — no error,
-    no log line, for days. Call this once at process startup so a missing/broken image turns
-    into an immediate boot-time crash instead of a silent per-request failure.
+    Never raises: the server polls this (server.SandboxGate) to stay up, refuse work and
+    recover on its own while the image is missing, instead of dying on it.
     """
     if os.environ.get("PDFMUX_SANDBOX", "process") != "docker":
-        return
+        return None
     try:
         proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
             ["docker", "image", "inspect", DOCKER_IMAGE],  # noqa: S607
@@ -139,15 +149,29 @@ def assert_sandbox_ready() -> None:
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(
-            f"PDFMUX_SANDBOX=docker but `docker image inspect {DOCKER_IMAGE}` could not run: {e}"
-        ) from e
+        return f"PDFMUX_SANDBOX=docker but `docker image inspect {DOCKER_IMAGE}` could not run: {e}"
     if proc.returncode != 0:
         stderr_tail = proc.stderr.decode("utf-8", errors="replace").strip()[-500:]
-        raise RuntimeError(
+        return (
             f"PDFMUX_SANDBOX=docker but image {DOCKER_IMAGE!r} is not available locally "
             f"(`docker image inspect` exit {proc.returncode}): {stderr_tail}"
         )
+    return None
+
+
+def assert_sandbox_ready() -> None:
+    """Raise if the sandbox can't run a parse. For scripts and one-shot checks.
+
+    The 2026-10-07 outage: ``PDFMUX_SANDBOX=docker`` but ``pdfmux-sandbox:latest`` was never
+    built on the box, so every call's ``docker run`` exited non-zero and (before the
+    returncode check above existed) was laundered into an empty-but-valid result — no error,
+    no log line, for days. The server no longer calls this at boot: raising there turned a
+    missing image into a restart loop (640,380 restarts, 2026-11-09). It uses
+    ``sandbox_status()`` through ``server.SandboxGate`` instead.
+    """
+    reason = sandbox_status()
+    if reason:
+        raise RuntimeError(reason)
 
 
 def describe() -> str:
