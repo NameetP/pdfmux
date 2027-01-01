@@ -107,3 +107,33 @@ class TestFixSpacedText:
         # The spaced line should be compacted
         lines = result.split("\n")
         assert len(lines[1]) < len("A n o t h e r  s p a c e d  o u t  l i n e  h e r e")
+
+
+class TestNonLatinScriptsAreLeftAlone:
+    """Accent stripping is a Latin rule. Applied to other scripts it corrupts them."""
+
+    def test_hangul_syllables_stay_whole(self) -> None:
+        """분 used to come out as three jamo, so a search for the word found nothing."""
+        text = "분기별 매출 보고서"
+        result = clean_text(text)
+        assert result == text
+        assert "보고서" in result
+        assert len(result) == len(text)
+
+    def test_japanese_voiced_kana_keep_their_mark(self) -> None:
+        """が used to come out as か: a different sound, and a different word."""
+        assert clean_text("が ぱ ガ ドキュメント") == "が ぱ ガ ドキュメント"
+
+    def test_russian_keeps_its_letters(self) -> None:
+        """й used to become и, ё became е, and a leading С became a Latin C."""
+        assert clean_text("Счёт за услуги, район") == "Счёт за услуги, район"
+
+    def test_greek_and_devanagari_are_unchanged(self) -> None:
+        assert clean_text("Ελληνικά άέή") == "Ελληνικά άέή"
+        assert clean_text("हिंदी क़ ज़") == "हिंदी क़ ज़"
+
+    def test_latin_accents_are_still_stripped(self) -> None:
+        assert clean_text("Résumé détaillé ñ") == "Resume detaille n"
+
+    def test_lone_cyrillic_es_among_latin_text_is_still_fixed(self) -> None:
+        assert clean_text("Vitamin С 500 mg") == "Vitamin C 500 mg"

@@ -30,6 +30,7 @@ GOOD_TEXT_THRESHOLD = 200  # chars — above this, page is probably fine
 MINIMAL_TEXT_THRESHOLD = 50  # chars — below this with images = bad
 EMPTY_TEXT_THRESHOLD = 20  # chars — below this = empty regardless
 PAGE_WINDOW = 50  # pages per batch for windowed processing
+RAW_FALLBACK_THRESHOLD = 50  # chars — below this, read the raw text layer as well
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +209,12 @@ def compute_document_confidence(
             first_five = ", ".join(str(p.page_num + 1) for p in empty_pages[:5])
             warnings.append(f"{len(empty_pages)} empty pages detected (first 5: {first_five}, ...)")
 
+    # Per-page handling notes (e.g. OCR could not read the page, text layer kept)
+    for p in pages:
+        for note in getattr(p, "notes", ()):
+            if note not in warnings:
+                warnings.append(note)
+
     # OCR readings to check against the original page
     flags = [f for p in pages for f in getattr(p, "review_flags", ())]
     if flags:
@@ -283,6 +290,15 @@ def audit_document(file_path: str | Path) -> DocumentAudit:
         for i, chunk in enumerate(chunks):
             page_num = start + i
             text = chunk.get("text", "")
+
+            # pymupdf4llm returns nothing for text printed over a picture that
+            # covers part of the page. The fast extractor falls back to the raw
+            # text layer for such pages; the audit has to read the same text, or
+            # a page fast mode reads correctly is called empty and sent to OCR.
+            if len(text.strip()) < RAW_FALLBACK_THRESHOLD and page_num < len(fitz_doc):
+                raw = fitz_doc[page_num].get_text("text").strip()
+                if len(raw) > len(text.strip()):
+                    text = raw
 
             # Column-aware reading order (A/B comparison — safe, no-op if uncertain)
             if page_num < len(fitz_doc):

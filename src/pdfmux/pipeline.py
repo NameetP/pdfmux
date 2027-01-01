@@ -16,7 +16,7 @@ import logging
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from pdfmux.audit import (
@@ -1022,10 +1022,18 @@ def _multipass_extract(
 
     1. Fast-extract every page and audit quality
     2. If all pages good → return immediately (zero overhead)
-    3. For bad/empty pages → re-extract with RapidOCR
-    4. For unrecovered pages → try LLM
-    5. Merge good fast text + OCR/LLM text in page order
+    3. For bad pages (some text + pictures) → OCR only the pictures and append
+    4. For empty pages, and bad pages step 3 did not help → full-page OCR
+    5. For unrecovered pages → try LLM
+    6. Merge good fast text + OCR/LLM text in page order
+
+    A full-page OCR reading replaces a bad page's text layer only when it is
+    longer *and* reproduces the scripts that layer is written in (see
+    ``pdfmux.ocr_accept``). Otherwise the text layer stays and the page carries
+    a note saying so.
     """
+    from pdfmux.ocr_accept import kept_text_layer_note, unread_scripts
+
     # Pass 1: Fast extract + audit
     audit = audit_document(file_path)
 
@@ -1056,6 +1064,34 @@ def _multipass_extract(
     ocr_lines_by_page: dict[int, tuple] = {}
     ocr_name = ""
     budget_warnings: list[str] = []
+    # Bad pages an OCR engine read without producing a usable replacement.
+    ocr_checked: set[int] = set()
+    # Scripts OCR failed to reproduce, per page whose text layer was kept.
+    kept_scripts: dict[int, tuple[str, ...]] = {}
+
+    def _take_full_page(page_num: int, new_text: str) -> bool:
+        """Apply the acceptance rule to a full-page reading; True if it was taken."""
+        page_audit = audit.pages[page_num]
+        if page_audit.quality == "empty":
+            if len(new_text.strip()) > 10:
+                ocr_results[page_num] = new_text
+                return True
+            return False
+        ocr_checked.add(page_num)
+        if len(new_text.strip()) <= len(page_audit.text.strip()):
+            return False
+        missing = unread_scripts(page_audit.text, new_text)
+        if missing:
+            kept_scripts[page_num] = missing
+            logger.info(
+                "Page %d: OCR did not reproduce the %s text layer; keeping the text layer",
+                page_num,
+                "/".join(missing),
+            )
+            return False
+        kept_scripts.pop(page_num, None)
+        ocr_results[page_num] = new_text
+        return True
 
     # OCR budget: dynamic based on classification
     effective_budget = _compute_ocr_budget(classification)
@@ -1091,18 +1127,23 @@ def _multipass_extract(
 
     if region_ocr_pages:
         try:
-            from pdfmux.regions import region_ocr_page
+            from pdfmux.ocr_review import review_page as _review_region
+            from pdfmux.regions import region_ocr
 
             for page_num in region_ocr_pages:
                 page_audit = audit.pages[page_num]
-                merged, n_regions = region_ocr_page(
-                    file_path,
-                    page_num,
-                    page_audit.text,
-                )
-                if n_regions > 0 and len(merged.strip()) > len(page_audit.text.strip()):
-                    ocr_results[page_num] = merged
-                    logger.info(f"Region OCR page {page_num}: recovered {n_regions} regions")
+                region = region_ocr(file_path, page_num, page_audit.text)
+                if region.n_recovered > 0 and len(region.text.strip()) > len(
+                    page_audit.text.strip()
+                ):
+                    ocr_results[page_num] = region.text
+                    # Only the picture text is an OCR reading; the text layer is not.
+                    ocr_line_flags[page_num] = _review_region(page_num, region.lines)
+                    ocr_lines_by_page[page_num] = region.lines
+                    ocr_name = "rapidocr"
+                    logger.info(
+                        f"Region OCR page {page_num}: recovered {region.n_recovered} regions"
+                    )
         except ImportError:
             logger.debug("Region OCR requires RapidOCR — falling back to full-page OCR")
             full_ocr_pages = pages_needing_ocr
@@ -1124,15 +1165,8 @@ def _multipass_extract(
                 if not page_ocr.success:
                     continue
                 ocr_text = page_ocr.text
-                page_audit = audit.pages[page_num]
 
-                if page_audit.quality == "empty":
-                    if len(ocr_text.strip()) > 10:
-                        ocr_results[page_num] = ocr_text
-                elif page_audit.quality == "bad":
-                    if len(ocr_text.strip()) > len(page_audit.text.strip()):
-                        ocr_results[page_num] = ocr_text
-                if ocr_results.get(page_num) == ocr_text and page_ocr.lines:
+                if _take_full_page(page_num, ocr_text) and page_ocr.lines:
                     from pdfmux.ocr_review import review_page
 
                     ocr_line_flags[page_num] = review_page(page_num, page_ocr.lines)
@@ -1149,14 +1183,7 @@ def _multipass_extract(
                 for page_num in still_need_full_ocr:
                     ocr_pages_result = list(ocr_legacy.extract(file_path, pages=[page_num]))
                     ocr_text = ocr_pages_result[0].text if ocr_pages_result else ""
-                    page_audit = audit.pages[page_num]
-
-                    if page_audit.quality == "empty":
-                        if len(ocr_text.strip()) > 10:
-                            ocr_results[page_num] = ocr_text
-                    elif page_audit.quality == "bad":
-                        if len(ocr_text.strip()) > len(page_audit.text.strip()):
-                            ocr_results[page_num] = ocr_text
+                    _take_full_page(page_num, ocr_text)
 
                 ocr_name = "surya"
         except Exception:
@@ -1173,14 +1200,7 @@ def _multipass_extract(
                 for page_num in still_bad:
                     llm_pages = list(llm.extract(file_path, pages=[page_num]))
                     llm_text = llm_pages[0].text if llm_pages else ""
-                    page_audit = audit.pages[page_num]
-
-                    if page_audit.quality == "empty":
-                        if len(llm_text.strip()) > 10:
-                            ocr_results[page_num] = llm_text
-                    elif page_audit.quality == "bad":
-                        if len(llm_text.strip()) > len(page_audit.text.strip()):
-                            ocr_results[page_num] = llm_text
+                    _take_full_page(page_num, llm_text)
 
                 if not ocr_name:
                     ocr_name = "gemini"
@@ -1227,12 +1247,24 @@ def _multipass_extract(
                     ocr_lines=ocr_lines_by_page.get(fp.page_num, ()),
                 )
             )
+        elif fp.page_num in ocr_checked:
+            # OCR read this page and found nothing better than its text layer, so the
+            # text layer stands. It is not an unrecovered page: telling the caller to
+            # install OCR, or cutting confidence, would be wrong on both counts.
+            scripts = kept_scripts.get(fp.page_num)
+            merged_pages.append(
+                replace(
+                    fp,
+                    quality=PageQuality.GOOD,
+                    notes=(kept_text_layer_note(fp.page_num, scripts),) if scripts else (),
+                )
+            )
         else:
             merged_pages.append(fp)
 
     # Build extractor name
     n_ocr = len(ocr_page_list)
-    n_unrecovered = len(still_bad) - sum(1 for p in still_bad if p in ocr_results)
+    n_unrecovered = sum(1 for p in still_bad if p not in ocr_results and p not in ocr_checked)
 
     if n_ocr > 0:
         name = f"pymupdf4llm + {ocr_name} ({n_ocr} pages re-extracted)"

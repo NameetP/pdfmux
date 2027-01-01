@@ -12,6 +12,7 @@ import logging
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import fitz  # PyMuPDF
 
@@ -192,8 +193,32 @@ class RapidOCRExtractor:
         ``bbox`` is in PDF points relative to the top-left of the visible page, so a
         flag can be drawn on the page image even if its line never reaches the text.
         """
+        return self._ocr_lines(doc, page_num, None, 200)
+
+    def ocr_clip_lines(
+        self,
+        doc: fitz.Document,
+        page_num: int,
+        clip: fitz.Rect,
+        *,
+        dpi: int = 200,
+    ) -> list[OCRLine]:
+        """OCR one rectangle of a page; ``bbox`` of each line is in page coordinates."""
+        if self._engine is None:
+            self._init_engine()
+        return self._ocr_lines(doc, page_num, clip, dpi)
+
+    def _ocr_lines(
+        self,
+        doc: fitz.Document,
+        page_num: int,
+        clip: fitz.Rect | None,
+        dpi: int,
+    ) -> list[OCRLine]:
         page = doc[page_num]
-        pix = render_pixmap(page, 200)
+        # render_pixmap trims a clip to the page, so measure the same rectangle here.
+        area = fitz.Rect(clip) & page.rect if clip is not None else page.rect
+        pix = render_pixmap(page, dpi, clip=clip)
         img_bytes = pix.tobytes("png")
 
         # Stash file+page provenance for _PdfmuxRapidOCRFilter so any upstream
@@ -204,25 +229,52 @@ class RapidOCRExtractor:
             _ocr_context.file_name = "<unknown>"
         _ocr_context.page_num = page_num
 
-        result = self._engine(img_bytes)
-
-        if not result.txts:
+        engine = self._engine
+        if engine is None:
             return []
-        scores = result.scores or ()
-        boxes = result.boxes if result.boxes is not None else ()
+        result = engine(img_bytes)
+
+        txts = getattr(result, "txts", None)
+        if not txts:
+            return []
+        scores = getattr(result, "scores", None) or ()
+        raw_boxes = getattr(result, "boxes", None)
+        boxes = raw_boxes if raw_boxes is not None else ()
         # Pixel -> point scale for this render (the pixel cap may have lowered the DPI).
-        sx = page.rect.width / pix.width if pix.width else 0.0
-        sy = page.rect.height / pix.height if pix.height else 0.0
+        sx = area.width / pix.width if pix.width else 0.0
+        sy = area.height / pix.height if pix.height else 0.0
+        # A clip is rendered from its own top-left; shift boxes back onto the page.
+        ox = area.x0 - page.rect.x0
+        oy = area.y0 - page.rect.y0
         lines: list[OCRLine] = []
-        for i, t in enumerate(result.txts):
+        for i, t in enumerate(txts):
             bbox = None
             if i < len(boxes) and sx and sy:
                 try:
                     xs = [float(pt[0]) for pt in boxes[i]]
                     ys = [float(pt[1]) for pt in boxes[i]]
-                    bbox = (min(xs) * sx, min(ys) * sy, max(xs) * sx, max(ys) * sy)
+                    bbox = (
+                        min(xs) * sx + ox,
+                        min(ys) * sy + oy,
+                        max(xs) * sx + ox,
+                        max(ys) * sy + oy,
+                    )
                 except (TypeError, ValueError, IndexError):
                     bbox = None
             score = float(scores[i]) if i < len(scores) else None
             lines.append(OCRLine(i, str(t), score, bbox))
         return lines
+
+
+# Typed loosely: @register returns a bare `type`, which a checker will not accept in a union.
+_shared: Any = None
+_shared_lock = threading.Lock()
+
+
+def shared_extractor() -> RapidOCRExtractor:
+    """One process-wide extractor, so callers that OCR many small regions load the models once."""
+    global _shared
+    with _shared_lock:
+        if _shared is None:
+            _shared = RapidOCRExtractor()
+        return _shared
