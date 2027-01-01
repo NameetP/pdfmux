@@ -14,6 +14,10 @@ Environment:
   PDFMUX_REMOTE_DATA_DIR     logs, kill switch, temp files (default ./data/remote)
   PDFMUX_REMOTE_PUBLIC_URL   e.g. https://mcp.pdfmux.com (for download links)
   PDFMUX_SANDBOX             docker | process
+  PDFMUX_SANDBOX_GRACE_S     how long to stay up refusing work while the sandbox is missing,
+                             before exiting 69 so the supervisor's start script can repair it
+                             (default 300; 0 = exit at once)
+  PDFMUX_SANDBOX_PROBE_S     seconds between sandbox probes (default 30)
   OPENAI_APPS_CHALLENGE      domain verification token
 """
 
@@ -30,6 +34,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +58,9 @@ from pdfmux.remote.kit import (
     untrusted,
 )
 from pdfmux.remote.outputs import table_csv, workbook_bytes
-from pdfmux.remote.sandbox import SandboxError, assert_sandbox_ready, run_parse
+from pdfmux.remote.sandbox import SandboxError, SandboxUnavailableError, run_parse, sandbox_status
+
+logger = logging.getLogger("pdfmux.remote.server")
 
 MAX_PAGES = 30
 INLINE_CSV_ROWS = 150
@@ -135,6 +142,119 @@ def _semaphore() -> asyncio.Semaphore:
     if _slots is None:
         _slots = asyncio.Semaphore(CONCURRENCY)
     return _slots
+
+
+# ---------------------------------------------------------------------------------------------
+# Sandbox readiness
+# ---------------------------------------------------------------------------------------------
+# The parse image runs only per request (`docker run --rm`), so between jobs nothing holds it
+# and image pruning has deleted it twice. The server used to raise at boot when it was missing.
+# Under a supervisor that is a restart loop: 640,380 restarts over four days (2026-11-09), then
+# 18k more and ten days down (2026-11-28 to 12-08), each restart writing a 40-line traceback.
+# And a server that was already up when the image vanished never noticed: it stayed "online"
+# and failed every call until someone restarted it.
+#
+# The gate replaces the boot crash. Three rules:
+#   closed at once   no parse is attempted while the sandbox is missing; callers get the
+#                    neutral "temporarily unavailable" text and their quota is untouched.
+#   heals itself     the sandbox is re-probed every PDFMUX_SANDBOX_PROBE_S, so the server
+#                    picks the image up again as soon as it is back, with no restart.
+#   loud, but slow   still missing after PDFMUX_SANDBOX_GRACE_S: exit EX_UNAVAILABLE with one
+#                    log line. The supervisor restarts the process, which re-runs the start
+#                    script's repair step (rebuild + alert), at most once per grace period
+#                    rather than several times a second.
+
+EX_UNAVAILABLE = 69  # sysexits.h: a service this program needs is unavailable
+RECHECK_S = 5.0  # while down, a tool call may trigger a fresh probe at most this often
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, "")))
+    except ValueError:
+        return default
+
+
+class SandboxGate:
+    """Whether the sandbox can run a parse right now, and for how long it has not been able to."""
+
+    def __init__(
+        self,
+        probe: Callable[[], str | None] | None = None,
+        grace_s: float | None = None,
+        probe_s: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._probe = probe or sandbox_status
+        self._clock = clock
+        self._lock = threading.Lock()
+        self.grace_s = _env_seconds("PDFMUX_SANDBOX_GRACE_S", 300) if grace_s is None else grace_s
+        self.probe_s = _env_seconds("PDFMUX_SANDBOX_PROBE_S", 30) if probe_s is None else probe_s
+        self.ready = True
+        self.reason: str | None = None
+        self.down_since: float | None = None
+        self.gave_up = False
+        self._probed_at: float | None = None
+
+    def check(self) -> bool:
+        """Probe now. Logs once when the sandbox goes missing and once when it returns."""
+        with self._lock:
+            reason = self._probe()
+            now = self._clock()
+            self._probed_at = now
+            if reason is None:
+                if not self.ready and self.down_since is not None:
+                    logger.warning(
+                        "sandbox is back after %ds; serving again", int(now - self.down_since)
+                    )
+                self.ready, self.reason, self.down_since = True, None, None
+            else:
+                if self.ready:
+                    self.down_since = now
+                    logger.error(
+                        "sandbox unavailable, refusing extract_tables calls (exit in %ds "
+                        "unless it returns): %s",
+                        int(self.grace_s),
+                        reason,
+                    )
+                self.ready, self.reason = False, reason
+            return self.ready
+
+    def ok(self) -> bool:
+        """For the request path: no probe while ready, a rate-limited one while down."""
+        if self.ready:
+            return True
+        if self._probed_at is not None and self._clock() - self._probed_at < RECHECK_S:
+            return False
+        return self.check()
+
+    def expired(self) -> bool:
+        """Down for the whole grace period: time to exit and let the supervisor repair it."""
+        return (
+            not self.ready
+            and self.down_since is not None
+            and self._clock() - self.down_since >= self.grace_s
+        )
+
+
+def _watchdog(
+    gate: SandboxGate, give_up: Callable[[], None], sleep: Callable[[float], None] = time.sleep
+) -> None:
+    """Probe on a timer, so recovery and the exit don't depend on traffic arriving."""
+    while True:
+        sleep(max(gate.probe_s, 1.0))
+        gate.check()
+        if gate.expired():
+            gate.gave_up = True
+            logger.critical(
+                "sandbox still unavailable after %ds; exiting %d so the supervisor can "
+                "repair it: %s",
+                int(gate.grace_s),
+                EX_UNAVAILABLE,
+                gate.reason,
+            )
+            give_up()
+            return
 
 
 # ---------------------------------------------------------------------------------------------
@@ -281,6 +401,19 @@ async def extract_tables_tool(request: Request, params: dict[str, Any]) -> dict[
     p = _paths()
     if is_disabled(p["kill"]):
         return _text_result(NEUTRAL["disabled"])
+    gate: SandboxGate = request.app.state.sandbox_gate
+    if not await asyncio.to_thread(gate.ok):  # before limits: an outage costs the caller nothing
+        append_jsonl(
+            p["calls"],
+            {
+                "ts": started,
+                "product": "pdfmux",
+                "tool": "extract_tables",
+                "ok": False,
+                "error": SandboxUnavailableError.__name__,
+            },
+        )
+        return _text_result(NEUTRAL["disabled"])
 
     meta = read_openai_meta(params)
     caller = identify_caller(meta, client_ip(request.headers))
@@ -326,6 +459,8 @@ async def extract_tables_tool(request: Request, params: dict[str, Any]) -> dict[
             parsed = await asyncio.to_thread(run_parse, pdf, MAX_PAGES)
         except (FetchError, SandboxError) as e:
             log.update(ok=False, error=type(e).__name__)
+            if isinstance(e, SandboxUnavailableError):  # the image went away under a running server
+                await asyncio.to_thread(gate.check)
             return _text_result(str(e))
         data = parsed.data
         LIMITS.record(caller, data.get("pages", 0))
@@ -493,18 +628,23 @@ def assert_neutral_copy() -> None:
         raise RuntimeError("banned copy in instructions")
 
 
-def create_app(start_sweeper: bool = True) -> Starlette:
+def create_app(start_sweeper: bool = True, gate: SandboxGate | None = None) -> Starlette:
+    """Build the app. A missing sandbox does not raise here: the gate refuses calls instead
+    (see "Sandbox readiness" above). ``run()`` adds the watchdog that re-probes and exits."""
     assert_neutral_copy()
-    assert_sandbox_ready()
+    gate = gate or SandboxGate()
+    gate.check()
     if start_sweeper:
         threading.Thread(target=_sweeper, daemon=True, name="pdfmux-remote-sweeper").start()
-    return Starlette(
+    app = Starlette(
         routes=[
             Route("/mcp/{token}", mcp_endpoint, methods=["GET", "POST"]),
             Route("/dl/{file_id}.xlsx", download, methods=["GET"]),
             Route("/.well-known/openai-apps-challenge", challenge, methods=["GET"]),
         ]
     )
+    app.state.sandbox_gate = gate
+    return app
 
 
 # ---------------------------------------------------------------------------------------------
@@ -555,11 +695,28 @@ def _log_config() -> dict[str, Any]:
 def run(host: str = "127.0.0.1", port: int = 8011) -> None:
     import uvicorn
 
-    uvicorn.run(
-        create_app(),
-        host=host,
-        port=port,
-        proxy_headers=False,
-        server_header=False,
-        log_config=_log_config(),
+    gate = SandboxGate()
+    app = create_app(gate=gate)
+    if gate.expired():  # PDFMUX_SANDBOX_GRACE_S=0: don't serve at all without a sandbox
+        logger.critical("PDFMUX_SANDBOX_GRACE_S=0 and no sandbox; exiting %d", EX_UNAVAILABLE)
+        raise SystemExit(EX_UNAVAILABLE)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            proxy_headers=False,
+            server_header=False,
+            log_config=_log_config(),
+        )
     )
+    if os.environ.get("PDFMUX_SANDBOX", "process") == "docker":
+        threading.Thread(
+            target=_watchdog,
+            args=(gate, lambda: setattr(server, "should_exit", True)),
+            daemon=True,
+            name="pdfmux-remote-sandbox-watchdog",
+        ).start()
+    server.run()
+    if gate.gave_up:
+        raise SystemExit(EX_UNAVAILABLE)

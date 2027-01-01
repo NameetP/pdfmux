@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`pdfmux serve --remote` turned a missing sandbox image into a restart loop.** With `PDFMUX_SANDBOX=docker`, `create_app()` raised when `pdfmux-sandbox:latest` was not on the host, so the process died in under a second and its supervisor started it again: 640,380 restarts over four days from 2026-11-09, then 18k more and ten days down (2026-11-28 to 12-08), each one writing a 40-line traceback. The image is only used per request (`docker run --rm`), so image pruning sees it as unused. The server now stays up and keeps a readiness gate (`SandboxGate`): while the sandbox is missing, `extract_tables` returns "This tool is temporarily unavailable" without fetching, parsing or charging the caller's quota; the sandbox is re-probed every `PDFMUX_SANDBOX_PROBE_S` (default 30) and calls resume as soon as it is back, with no restart. If it is still missing after `PDFMUX_SANDBOX_GRACE_S` (default 300), the process logs one line and exits 69 (`EX_UNAVAILABLE`) so a supervisor can run its repair step, at most once per grace period. `PDFMUX_SANDBOX_GRACE_S=0` keeps exit-at-boot, with one line instead of a traceback.
+- **A server that was already running when the image vanished never noticed.** It stayed "online" and answered every call with "This PDF couldn't be read". `docker run` exit 125 (the container never started) now raises `SandboxUnavailableError`, closes the gate at once and gets the same recovery and exit path.
+
 ## 1.10.0 (2026-12-24) — gpt-6-luna default ahead of gpt-4o retirement; scanned-table checks; MCP resource-guard close-out; optional Awazira extractor
 
 Ships the changes that accumulated on `main` after 1.9.0. Headline: OpenAI retires `gpt-4o` and `gpt-4o-mini` from the API on **2027-01-14** and recommends `gpt-6-luna` as the successor, so the OpenAI provider now defaults to `gpt-6-luna`. Any `pip install pdfmux` before this release would have defaulted to a model that stops working on that date (#67, #69).

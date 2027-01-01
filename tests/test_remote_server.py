@@ -22,7 +22,7 @@ from pdfmux.remote import server as server_mod
 from pdfmux.remote.fetch import FetchError, fetch_pdf, validate_url
 from pdfmux.remote.kit import Caller, Limits, client_ip, find_banned_copy, untrusted
 from pdfmux.remote.outputs import table_csv, workbook_bytes
-from pdfmux.remote.sandbox import SandboxError, run_parse
+from pdfmux.remote.sandbox import SandboxError, SandboxUnavailableError, run_parse
 from test_remote_tables import HEADER, make_pdf, statement_rows
 
 TOKEN = "t" * 48
@@ -257,18 +257,294 @@ def test_assert_sandbox_ready_fails_loudly_when_docker_binary_missing(
         sandbox_mod.assert_sandbox_ready()
 
 
-def test_create_app_runs_the_sandbox_readiness_assertion_at_startup(
-    monkeypatch: pytest.MonkeyPatch,
+# ---------------------------------------------------------------------------------------------
+# sandbox readiness gate: a missing image must not become a restart loop
+# ---------------------------------------------------------------------------------------------
+# Regression for the pdfmux-plugin crash loops (640,380 restarts from 2026-11-09; 18k more and
+# ten days down, 2026-11-28 to 12-08). create_app() raised when `pdfmux-sandbox:latest` was
+# missing, the process died in under a second, and the supervisor started it again, forever.
+
+MISSING = "PDFMUX_SANDBOX=docker but image 'pdfmux-sandbox:latest' is not available locally"
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class FakeSandbox:
+    """Stands in for sandbox_status(): flip ``reason`` to take the image away or bring it back."""
+
+    def __init__(self, reason: str | None = MISSING) -> None:
+        self.reason = reason
+        self.probes = 0
+
+    def __call__(self) -> str | None:
+        self.probes += 1
+        return self.reason
+
+
+def test_docker_run_failure_is_reported_as_unavailable_not_as_a_bad_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Wiring check: create_app() must actually call the boot-time assertion (the point of
-    Fix 1's second half — fail at boot, not per-request), not just define it unused."""
+    """Exit 125 is docker failing to start the container (image gone), not the PDF's fault."""
+    monkeypatch.setenv("PDFMUX_SANDBOX", "docker")
+    pdf = tmp_path / "job" / "in.pdf"
+    pdf.parent.mkdir()
+    pdf.write_bytes(b"%PDF-1.4")
 
-    def boom() -> None:
-        raise RuntimeError("sandbox not ready")
+    class _NoImage:
+        returncode = 125
+        stdout = b""
+        stderr = b"Unable to find image 'pdfmux-sandbox:latest' locally"
 
-    monkeypatch.setattr(server_mod, "assert_sandbox_ready", boom)
-    with pytest.raises(RuntimeError, match="sandbox not ready"):
-        server_mod.create_app(start_sweeper=False)
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", lambda *a, **k: _NoImage())
+    with pytest.raises(SandboxUnavailableError, match="temporarily unavailable"):
+        run_parse(pdf)
+
+
+def test_gate_logs_once_per_outage_and_once_on_recovery(caplog: pytest.LogCaptureFixture) -> None:
+    clock, sandbox = FakeClock(), FakeSandbox()
+    gate = server_mod.SandboxGate(probe=sandbox, grace_s=300, probe_s=30, clock=clock)
+    with caplog.at_level(logging.WARNING, logger="pdfmux.remote.server"):
+        for _ in range(5):
+            assert gate.check() is False
+            clock.now += 30
+        assert gate.expired() is False  # 150s into a 300s grace
+        sandbox.reason = None
+        assert gate.check() is True
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 2, lines  # not one per probe: the old loop wrote 8.6 MB of tracebacks
+    assert "sandbox unavailable" in lines[0] and "is not available locally" in lines[0]
+    assert "sandbox is back after 150s" in lines[1]
+    assert gate.down_since is None and gate.expired() is False
+
+
+def test_gate_rate_limits_probes_on_the_request_path() -> None:
+    clock, sandbox = FakeClock(), FakeSandbox()
+    gate = server_mod.SandboxGate(probe=sandbox, grace_s=300, probe_s=30, clock=clock)
+    gate.check()
+    for _ in range(50):  # a burst of calls during an outage must not fork 50 `docker` processes
+        assert gate.ok() is False
+    assert sandbox.probes == 1
+    clock.now += server_mod.RECHECK_S
+    sandbox.reason = None
+    assert gate.ok() is True and sandbox.probes == 2
+    for _ in range(50):  # and none at all while healthy
+        assert gate.ok() is True
+    assert sandbox.probes == 2
+
+
+def test_missing_image_refuses_calls_instead_of_crashing_and_recovers_without_a_restart(
+    app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, sandbox = FakeClock(), FakeSandbox()
+    gate = server_mod.SandboxGate(probe=sandbox, grace_s=300, probe_s=30, clock=clock)
+    # The regression itself: this line used to raise RuntimeError and kill the process.
+    client = TestClient(server_mod.create_app(start_sweeper=False, gate=gate))
+
+    def must_not_parse(*_a, **_k):
+        raise AssertionError("no fetch or parse may run while the sandbox is missing")
+
+    real_fetch = server_mod.fetch_pdf
+    monkeypatch.setattr(server_mod, "fetch_pdf", must_not_parse)
+
+    # The server answers: ChatGPT still sees the tool, and calls fail closed with neutral copy.
+    assert rpc(client, "tools/list").json()["result"]["tools"][0]["name"] == "extract_tables"
+    for _ in range(5):  # more than the fixture's daily limit of 3
+        res = call(client, {"pdf_url": "https://files.example.com/x.pdf"}, subject="waiting")
+        assert res["isError"] is True
+        assert (
+            res["content"][0]["text"]
+            == "This tool is temporarily unavailable. Please try again later."
+        )
+    rows = [json.loads(x) for x in (tmp_path / "data" / "calls.jsonl").read_text().splitlines()]
+    assert {r["error"] for r in rows} == {"SandboxUnavailableError"} and len(rows) == 5
+
+    # The image comes back (the start script or an operator rebuilt it): same process serves again,
+    # and the refused calls did not eat the caller's quota.
+    sandbox.reason = None
+    clock.now += server_mod.RECHECK_S
+    monkeypatch.setattr(server_mod, "fetch_pdf", real_fetch)
+    for _ in range(3):
+        ok = call(client, {"pdf_url": "https://files.example.com/x.pdf"}, subject="waiting")
+        assert ok["isError"] is False and ok["structuredContent"]["tables"][0]["rowCount"] == 15
+
+
+def test_image_vanishing_under_a_running_server_closes_the_gate(
+    app: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the server stayed "online" and told every caller their PDF couldn't be read."""
+    clock, sandbox = FakeClock(), FakeSandbox(reason=None)
+    gate = server_mod.SandboxGate(probe=sandbox, grace_s=300, probe_s=30, clock=clock)
+    client = TestClient(server_mod.create_app(start_sweeper=False, gate=gate))
+    assert gate.ready is True
+
+    parses = 0
+
+    def docker_run_fails(*_a, **_k):
+        nonlocal parses
+        parses += 1
+        raise SandboxUnavailableError(
+            "This tool is temporarily unavailable. Please try again later."
+        )
+
+    monkeypatch.setattr(server_mod, "run_parse", docker_run_fails)
+    sandbox.reason = MISSING
+    first = call(client, {"pdf_url": "https://files.example.com/x.pdf"})
+    assert "temporarily unavailable" in first["content"][0]["text"]
+    assert gate.ready is False and gate.down_since == clock.now  # the failure re-probed at once
+    call(client, {"pdf_url": "https://files.example.com/x.pdf"})
+    assert parses == 1  # the second call never reached docker
+
+
+def test_watchdog_exits_only_after_the_grace_period_and_not_if_the_image_returns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Stop(Exception):
+        pass
+
+    def run_watchdog(sandbox: FakeSandbox, heal_after: int | None) -> tuple[list[float], list[int]]:
+        clock = FakeClock()
+        gate = server_mod.SandboxGate(probe=sandbox, grace_s=300, probe_s=30, clock=clock)
+        gate.check()
+        naps: list[float] = []
+        gave_up: list[int] = []
+
+        def sleep(s: float) -> None:
+            if len(naps) >= 40:
+                raise Stop
+            naps.append(s)
+            clock.now += s
+            if heal_after is not None and len(naps) == heal_after:
+                sandbox.reason = None
+
+        try:
+            server_mod._watchdog(gate, lambda: gave_up.append(len(naps)), sleep=sleep)
+        except Stop:
+            pass
+        assert gate.gave_up is bool(gave_up)
+        return naps, gave_up
+
+    with caplog.at_level(logging.CRITICAL, logger="pdfmux.remote.server"):
+        naps, gave_up = run_watchdog(FakeSandbox(), heal_after=None)
+    assert gave_up == [10] and sum(naps) == 300  # one exit, at the grace period, then it stops
+    assert [r.getMessage() for r in caplog.records if "exiting 69" in r.getMessage()]
+
+    naps, gave_up = run_watchdog(FakeSandbox(), heal_after=3)
+    assert gave_up == [] and len(naps) == 40  # healed at 90s: keeps running, never exits
+
+
+class FakeUvicornServer:
+    started = 0
+
+    def __init__(self, config) -> None:
+        self.config = config
+        self.should_exit = False
+
+    def run(self) -> None:
+        type(self).started += 1
+
+
+def test_run_with_zero_grace_exits_without_a_traceback_and_never_binds_the_port(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import uvicorn
+
+    monkeypatch.setenv("PDFMUX_SANDBOX_GRACE_S", "0")
+    monkeypatch.setattr(server_mod, "sandbox_status", lambda: MISSING)
+    monkeypatch.setattr(uvicorn, "Server", FakeUvicornServer)
+    FakeUvicornServer.started = 0
+    with caplog.at_level(logging.ERROR, logger="pdfmux.remote.server"):
+        with pytest.raises(SystemExit) as exc:  # SystemExit, not RuntimeError: no traceback
+            server_mod.run()
+    assert exc.value.code == server_mod.EX_UNAVAILABLE == 69
+    assert FakeUvicornServer.started == 0
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 2 and MISSING in lines[0] and "exiting 69" in lines[1]
+
+
+def test_run_exits_69_after_the_watchdog_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+
+    class GivesUp(FakeUvicornServer):
+        def run(self) -> None:
+            self.config.app.state.sandbox_gate.gave_up = True  # what the watchdog thread does
+
+    monkeypatch.setattr(uvicorn, "Server", GivesUp)
+    with pytest.raises(SystemExit) as exc:
+        server_mod.run()
+    assert exc.value.code == 69
+
+    monkeypatch.setattr(uvicorn, "Server", FakeUvicornServer)
+    server_mod.run()  # a normal shutdown is still a clean return
+
+
+def test_serve_remote_process_survives_a_missing_image_then_exits_once(tmp_path: Path) -> None:
+    """The real thing: `pdfmux serve --remote` with a `docker` that has no image.
+
+    Old behaviour: exit 1 in under a second with a 40-line traceback, every restart. New: the
+    process is still up after the point where the old one had died, then leaves once, exit 69."""
+    import os
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text("#!/bin/sh\necho 'Error response from daemon: No such image' >&2\nexit 1\n")
+    docker.chmod(0o755)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "PDFMUX_SANDBOX": "docker",
+        "PDFMUX_SANDBOX_GRACE_S": "4",
+        "PDFMUX_SANDBOX_PROBE_S": "1",
+        "PDFMUX_REMOTE_TOKEN": TOKEN,
+        "PDFMUX_REMOTE_DATA_DIR": str(tmp_path / "data"),
+        "NO_COLOR": "1",
+    }
+    cmd = [sys.executable, "-c", "from pdfmux.cli import app; app()"]
+    cmd += ["serve", "--remote", "--port", str(port)]
+    started = time.monotonic()
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    try:
+        refused = None
+        deadline = time.monotonic() + 30
+        while refused is None and proc.poll() is None and time.monotonic() < deadline:
+            try:
+                r = httpx.post(
+                    f"http://127.0.0.1:{port}/mcp/{TOKEN}",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "extract_tables", "arguments": {"pdf_url": "https://x"}},
+                    },
+                    timeout=5,
+                )
+                refused = r.json()["result"]
+            except httpx.TransportError:
+                time.sleep(0.1)
+        assert refused is not None, "the server died before it answered a single request"
+        assert refused["isError"] is True
+        assert "temporarily unavailable" in refused["content"][0]["text"]
+        _out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 69
+    assert time.monotonic() - started >= 4  # it waited out the grace period
+    assert "Traceback" not in err
+    assert err.count("sandbox unavailable, refusing") == 1
+    assert err.count("sandbox still unavailable after 4s; exiting 69") == 1
 
 
 # ---------------------------------------------------------------------------------------------
