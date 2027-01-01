@@ -93,14 +93,54 @@ def _classification_to_page_types(c: PDFClassification) -> list[str]:
     return types
 
 
-def _ocr_page(file_path: Path, page_num: int, current_text: str) -> tuple[str, str, tuple] | None:
+def _ocr_page(
+    file_path: Path,
+    page_num: int,
+    current_text: str,
+    kept_scripts: list[str] | None = None,
+) -> tuple[str, str, tuple] | None:
     """Re-extract a single page with OCR/LLM fall-throughs.
 
     Returns ``(text, extractor_name, review_flags)`` on success, ``None`` if no
     extractor produced better text than ``current_text``. ``review_flags`` is
     RapidOCR's line-scored review (empty for other engines; the caller adds
     date checks).
+
+    Same rules as the batch pipeline: a page that already has a text layer gets
+    its pictures read and appended first, and a full-page reading replaces that
+    text layer only if it reproduces the scripts the layer is written in (see
+    ``pdfmux.ocr_accept``). When a reading is turned down for that reason and
+    nothing better follows, ``kept_scripts`` is filled with the scripts OCR
+    could not read.
     """
+    from pdfmux.audit import EMPTY_TEXT_THRESHOLD
+    from pdfmux.ocr_accept import unread_scripts
+
+    has_text_layer = len(current_text.strip()) >= EMPTY_TEXT_THRESHOLD
+    rejected: list[str] = []
+
+    def _better(new_text: str) -> bool:
+        if len(new_text.strip()) <= len(current_text.strip()):
+            return False
+        if has_text_layer:
+            missing = unread_scripts(current_text, new_text)
+            if missing:
+                rejected[:] = missing
+                return False
+        return True
+
+    # 0) Pictures only, keeping the text layer as it is
+    if has_text_layer:
+        try:
+            from pdfmux.ocr_review import review_page
+            from pdfmux.regions import region_ocr
+
+            region = region_ocr(file_path, page_num, current_text)
+            if region.n_recovered > 0 and len(region.text.strip()) > len(current_text.strip()):
+                return region.text, "rapidocr", review_page(page_num, region.lines)
+        except Exception as e:
+            logger.debug("Region OCR streaming page %d failed: %s", page_num, e)
+
     # 1) RapidOCR
     try:
         from pdfmux.extractors.rapid_ocr import RapidOCRExtractor
@@ -109,7 +149,7 @@ def _ocr_page(file_path: Path, page_num: int, current_text: str) -> tuple[str, s
         if ocr.available():
             results = list(ocr.extract(file_path, pages=[page_num]))
             if results and results[0].text.strip():
-                if len(results[0].text.strip()) > len(current_text.strip()):
+                if _better(results[0].text):
                     return results[0].text, "rapidocr", results[0].review_flags
     except Exception as e:
         logger.debug("RapidOCR streaming page %d failed: %s", page_num, e)
@@ -122,7 +162,7 @@ def _ocr_page(file_path: Path, page_num: int, current_text: str) -> tuple[str, s
         if ocr_legacy.available():
             results = list(ocr_legacy.extract(file_path, pages=[page_num]))
             if results and results[0].text.strip():
-                if len(results[0].text.strip()) > len(current_text.strip()):
+                if _better(results[0].text):
                     return results[0].text, "surya", ()
     except Exception as e:
         logger.debug("Surya streaming page %d failed: %s", page_num, e)
@@ -135,11 +175,13 @@ def _ocr_page(file_path: Path, page_num: int, current_text: str) -> tuple[str, s
         if llm.available():
             results = list(llm.extract(file_path, pages=[page_num]))
             if results and results[0].text.strip():
-                if len(results[0].text.strip()) > len(current_text.strip()):
+                if _better(results[0].text):
                     return results[0].text, "gemini", ()
     except Exception as e:
         logger.debug("LLM streaming page %d failed: %s", page_num, e)
 
+    if kept_scripts is not None:
+        kept_scripts[:] = rejected
     return None
 
 
@@ -281,11 +323,20 @@ def process_streaming(
 
         for page_num in bad_or_empty:
             pa = audit.pages[page_num]
-            ocr_attempt = _ocr_page(file_path, page_num, pa.text)
+            kept_scripts: list[str] = []
+            ocr_attempt = _ocr_page(file_path, page_num, pa.text, kept_scripts)
             if ocr_attempt is None:
                 # Emit the original (low-confidence) page so consumers always
                 # see one event per page.
                 pr = page_results[page_num]
+                if kept_scripts:
+                    from dataclasses import replace
+
+                    from pdfmux.ocr_accept import kept_text_layer_note
+
+                    # Surfaces as a warning event when the totals are computed.
+                    note = kept_text_layer_note(page_num, kept_scripts)
+                    pr = page_results[page_num] = replace(pr, notes=(note,))
                 yield StreamEvent(
                     type="page",
                     data={

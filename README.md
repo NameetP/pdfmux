@@ -725,6 +725,32 @@ pdfmux review export ./archive -o flags.csv   # every open flag, worst documents
 The manifest is keyed by each PDF's SHA-256, so renaming or moving a file keeps its review.
 `--state all` exports resolved and gone flags too.
 
+### Pages with a text layer and pictures
+
+A page with little text and a picture gets a second look in standard quality. pdfmux
+keeps the page's own text and reads only the pictures, then appends what it found:
+
+```
+분기별 매출 보고서 - 서울 본사          <- text layer, kept exactly
+담당: 김민수 부장 (재무팀)
+
+Figure 1. Revenue by region, 2026      <- read from the picture
+Seoul 1,250 Busan 840 Incheon 410
+```
+
+A full-page OCR reading replaces a page's text layer only if it reproduces at least half
+the letters of each script that layer is written in (`PDFMUX_OCR_MIN_TEXT_RECALL`,
+default `0.5`; `0` turns the check off). RapidOCR's default models read Chinese and
+Latin, so without this rule a Korean or Arabic page could be replaced by a few wrong
+characters. When a reading is turned down, the text layer stays and you are told:
+
+```
+⚠ Page 1: OCR could not read this page's Hangul text, so the page's own text layer was kept. Text inside pictures on this page may be missing.
+```
+
+OCR still cannot read Korean, Arabic, Thai or Devanagari inside pictures or on scanned
+pages. The rule protects text the PDF already carries; it does not add languages to OCR.
+
 ### Memory
 
 OCR needs about 1.3 GB per worker process. `PDFMUX_OCR_WORKERS` (default 4) sets how many

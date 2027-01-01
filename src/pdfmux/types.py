@@ -102,6 +102,8 @@ class PageResult:
     review_flags: tuple = ()
     # Lines as the OCR engine read them, with score and bbox (pdfmux.ocr_review.OCRLine).
     ocr_lines: tuple = ()
+    # Plain-language notes about how this page was handled; surfaced as warnings.
+    notes: tuple[str, ...] = ()
 
     @property
     def char_count(self) -> int:

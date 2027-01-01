@@ -12,11 +12,12 @@ Pipeline rule:
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 import fitz  # PyMuPDF
 
-from pdfmux.render import render_pixmap
+from pdfmux.ocr_review import OCRLine
 from pdfmux.types import WeakRegion
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,49 @@ def detect_weak_regions(
     return regions
 
 
+def ocr_region_lines(
+    file_path: str | Path,
+    region: WeakRegion,
+    *,
+    dpi: int = 200,
+) -> list[OCRLine]:
+    """OCR one region of a page and keep each line's score and position.
+
+    Renders only the region at ``dpi`` and reads it with the shared RapidOCR
+    engine. ``bbox`` of each line is in page coordinates (PDF points).
+
+    Returns:
+        Lines in reading order; empty if RapidOCR is not installed, the region
+        holds no text, or OCR failed (logged as a warning).
+    """
+    try:
+        from pdfmux.extractors.rapid_ocr import shared_extractor
+
+        extractor = shared_extractor()
+        if not extractor.available():
+            logger.debug("RapidOCR not available for region OCR")
+            return []
+    except ImportError:
+        logger.debug("RapidOCR not available for region OCR")
+        return []
+
+    try:
+        from pdfmux.pdf_cache import get_doc
+
+        doc = get_doc(file_path)
+    except ImportError:
+        doc = fitz.open(str(file_path))
+    if region.page_num >= len(doc):
+        return []
+
+    try:
+        return extractor.ocr_clip_lines(doc, region.page_num, fitz.Rect(region.bbox), dpi=dpi)
+    except Exception as e:
+        # Not debug: a failure here means picture text is silently left out.
+        logger.warning("Region OCR failed on page %d: %s", region.page_num, e)
+        return []
+
+
 def ocr_region(
     file_path: str | Path,
     region: WeakRegion,
@@ -87,8 +131,6 @@ def ocr_region(
     dpi: int = 200,
 ) -> str:
     """OCR a specific region of a page.
-
-    Renders the region at the given DPI and runs OCR on the cropped image.
 
     Args:
         file_path: Path to the PDF file.
@@ -98,41 +140,7 @@ def ocr_region(
     Returns:
         Extracted text from the region, or empty string on failure.
     """
-    try:
-        from rapidocr import RapidOCR
-    except ImportError:
-        logger.debug("RapidOCR not available for region OCR")
-        return ""
-
-    try:
-        from pdfmux.pdf_cache import get_doc
-
-        doc = get_doc(file_path)
-    except ImportError:
-        doc = fitz.open(str(file_path))
-    if region.page_num >= len(doc):
-        return ""
-
-    page = doc[region.page_num]
-    clip_rect = fitz.Rect(region.bbox)
-
-    # Render just the clipped region at target DPI
-    pix = render_pixmap(page, dpi, clip=clip_rect)
-
-    # Convert to bytes for OCR
-    img_bytes = pix.tobytes("png")
-
-    # Run OCR on the cropped image
-    try:
-        engine = RapidOCR()
-        result = engine(img_bytes)
-        if result and result[0]:
-            lines = [item[1] for item in result[0]]
-            return "\n".join(lines)
-    except Exception as e:
-        logger.debug(f"Region OCR failed: {e}")
-
-    return ""
+    return "\n".join(line.text for line in ocr_region_lines(file_path, region, dpi=dpi))
 
 
 def merge_region_text(
@@ -174,6 +182,57 @@ def merge_region_text(
     return "\n\n".join(parts)
 
 
+@dataclass(frozen=True)
+class RegionOCR:
+    """A page's text layer with the text read from its pictures appended."""
+
+    text: str
+    n_recovered: int  # regions that yielded text
+    lines: tuple[OCRLine, ...] = ()  # the OCR'd lines only, indexed across the page
+
+
+def region_ocr(
+    file_path: str | Path,
+    page_num: int,
+    page_text: str,
+) -> RegionOCR:
+    """Read the pictures on a page and append their text to the page's text layer.
+
+    The text layer is never re-read: only image regions with no text over them
+    are sent to OCR, so digital text stays exact whatever script it is in.
+    """
+    regions = detect_weak_regions(file_path, page_num)
+    if not regions:
+        return RegionOCR(page_text, 0)
+
+    # Top-to-bottom, so line indexes follow the order the text is appended in.
+    regions = sorted(regions, key=lambda r: r.bbox[1])
+    region_texts: list[str] = []
+    lines: list[OCRLine] = []
+    text_bboxes = _page_text_bboxes(file_path, page_num)
+    for region in regions:
+        # Text printed over a picture is in the text layer already, exactly.
+        # Reading it again from pixels would only add a second, worse copy.
+        region_lines = [
+            line
+            for line in ocr_region_lines(file_path, region)
+            if not _rereads_text_layer(line, text_bboxes)
+        ]
+        region_texts.append("\n".join(line.text for line in region_lines))
+        for line in region_lines:
+            lines.append(OCRLine(len(lines), line.text, line.score, line.bbox))
+
+    merged = merge_region_text(page_text, regions, region_texts)
+    n_recovered = sum(1 for t in region_texts if t.strip())
+
+    logger.info(
+        f"Page {page_num}: region OCR recovered text from "
+        f"{n_recovered}/{len(regions)} image regions"
+    )
+
+    return RegionOCR(merged, n_recovered, tuple(lines))
+
+
 def region_ocr_page(
     file_path: str | Path,
     page_num: int,
@@ -191,24 +250,32 @@ def region_ocr_page(
     Returns:
         (merged_text, region_count) tuple.
     """
-    regions = detect_weak_regions(file_path, page_num)
-    if not regions:
-        return page_text, 0
+    result = region_ocr(file_path, page_num, page_text)
+    return result.text, result.n_recovered
 
-    region_texts = []
-    for region in regions:
-        text = ocr_region(file_path, region)
-        region_texts.append(text)
 
-    merged = merge_region_text(page_text, regions, region_texts)
-    n_recovered = sum(1 for t in region_texts if t.strip())
+def _page_text_bboxes(file_path: str | Path, page_num: int) -> list[fitz.Rect]:
+    try:
+        from pdfmux.pdf_cache import get_doc
 
-    logger.info(
-        f"Page {page_num}: region OCR recovered text from "
-        f"{n_recovered}/{len(regions)} image regions"
-    )
+        doc = get_doc(file_path)
+    except ImportError:
+        doc = fitz.open(str(file_path))
+    if page_num >= len(doc):
+        return []
+    return _get_text_bboxes(doc[page_num])
 
-    return merged, n_recovered
+
+def _rereads_text_layer(line: OCRLine, text_bboxes: list[fitz.Rect]) -> bool:
+    """True when more than half of an OCR line lies over text the page already has."""
+    if line.bbox is None or not text_bboxes:
+        return False
+    rect = fitz.Rect(line.bbox)
+    area = rect.get_area()
+    if area <= 0:
+        return False
+    covered = sum((rect & t).get_area() for t in text_bboxes if rect.intersects(t))
+    return covered / area > 0.5
 
 
 def _get_image_bboxes(page: fitz.Page) -> list[fitz.Rect]:

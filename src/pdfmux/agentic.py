@@ -120,7 +120,11 @@ def agentic_improve(
         still_low = []
         for idx, original_page in low_confidence_pages:
             re_page = _find_page(re_extracted, original_page.page_num)
-            if re_page and re_page.confidence > original_page.confidence:
+            if (
+                re_page
+                and re_page.confidence > original_page.confidence
+                and not _ocr_lost_the_text_layer(original_page, re_page)
+            ):
                 improved[idx] = re_page
                 logger.debug(
                     "Page %d improved: %.2f → %.2f (%s → %s)",
@@ -159,6 +163,27 @@ def agentic_improve(
         )
 
     return improved, name, passes_used
+
+
+def _ocr_lost_the_text_layer(original: PageResult, candidate: PageResult) -> bool:
+    """True when an OCR reading would replace digital text it could not reproduce.
+
+    An OCR extractor reports a fixed confidence whatever it read, so confidence
+    alone would let a wrong-script reading replace a correct text layer.
+    """
+    if original.ocr_applied or not candidate.ocr_applied:
+        return False
+    from pdfmux.ocr_accept import unread_scripts
+
+    missing = unread_scripts(original.text, candidate.text)
+    if missing:
+        logger.info(
+            "Page %d: %s did not reproduce the %s text layer; keeping the text layer",
+            original.page_num,
+            candidate.extractor,
+            "/".join(missing),
+        )
+    return bool(missing)
 
 
 def _get_fallback_extractors(current: str) -> list[str]:

@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — pages with a text layer and pictures; non-Latin text
+
+Found by reproducing #10 (a Korean PDF came back as Chinese characters through the MCP server). The report was right about the cause: `quality="standard"` sent pages to OCR that `quality="fast"` read correctly. Four separate faults were behind it, and three of them affect English documents too.
+
+### Fixed
+
+- **Text printed over a picture was read as an empty page.** pymupdf4llm returns nothing for text that sits on a picture covering part of the page. The fast extractor already falls back to the raw text layer for such pages; the audit that decides which pages need OCR did not, so it called the page empty. With `pdfmux[ocr]` installed the page was replaced by an OCR reading of its own digital text. Without it (the default install) standard quality returned **no text at all** for the page, where fast quality returned all of it. The audit now reads the same text layer.
+- **Region OCR never ran.** The step that reads only a page's pictures and keeps its text layer called RapidOCR with the pre-3.0 result shape. `rapidocr>=3.0.0` (the only range pdfmux allows) returns an object, the call raised `'RapidOCROutput' object is not subscriptable`, and the error was logged at DEBUG. Every page with some text and a picture therefore fell through to full-page OCR. It now reads the 3.x result, reuses one engine instead of loading the models per picture, and logs a failure as a warning.
+- **A longer OCR reading replaced the text layer even when OCR could not read the page.** RapidOCR's default models read Chinese and Latin. A Korean page came back as a few wrong characters plus the caption in its picture, which was longer than the two Korean lines it replaced. A full-page reading now replaces a readable text layer only if it reproduces at least half the letters of each script that layer is written in (`PDFMUX_OCR_MIN_TEXT_RECALL`, default 0.5; 0 turns the check off). Otherwise the text layer is kept and a warning names the page and the script. The same rule applies in `extract_streaming` and in the agentic re-extraction pass.
+- **Korean, Japanese and Russian output was altered.** The step that strips accents from Latin letters ran on every script. Hangul syllables came out as separate jamo (`분` as three code points, so searching the output for a Korean word found nothing), Japanese voiced kana lost their mark (`が` became `か`), and Russian `й`/`ё` became `и`/`е`. A Cyrillic `С` at the start of a Russian word was also turned into a Latin `C`. Accent stripping is now limited to Latin letters, and `С` is only replaced where it stands alone among Latin text.
+- **A correct page was reported as unrecovered.** A page with under 200 characters and a picture that OCR read and found nothing more on was counted as "could not be recovered": confidence was cut by up to 0.4 and the warning said to install `pdfmux[ocr]`, which was already installed. Such a page now keeps the confidence of its text layer. Without an OCR engine the warning still shows, because nothing read the picture.
+
+### Changed
+
+- On a page with a text layer and pictures, picture text is appended after the page's own text instead of the whole page being replaced by OCR output. Only the appended lines are OCR readings: `ocr_lines` and review flags on such a page cover those lines, not the digital text.
+- OCR lines that lie over text the page already has are dropped from region OCR, so text printed on a picture is not added a second time.
+- `PageResult.notes` (tuple of strings, default empty) carries per-page handling notes; they appear in `warnings`.
+
+### Measured
+
+RapidOCR 3.10.1, PP-OCRv6 models, one-page fixtures built with PyMuPDF.
+
+| Page | Before (standard) | After (standard) |
+|---|---|---|
+| 2 Korean lines + picture with a 4-line English caption | `:早()` + caption; Korean lost | Korean lines + caption |
+| 4 English lines printed over a picture, no OCR installed | 0 characters, "No text extracted from any page" | 284 characters, same as fast |
+| 4 Korean sentences + picture with no text, OCR installed | confidence 0.40, "Install pdfmux[ocr]" | confidence 0.80, no such warning |
+
+### Not changed
+
+- RapidOCR still cannot read Korean (or Arabic, Thai, Devanagari) **inside pictures or on scanned pages**: its default models do not cover those scripts. This release stops that from damaging text the PDF already carries; it does not add those languages to OCR.
+- A full-page background picture is not counted as a picture by the audit, so text inside it is still not read.
+- `þ` is still rewritten to `+` in Latin text, which is wrong for Icelandic.
+
 ## 1.10.0 (2026-12-24) — gpt-6-luna default ahead of gpt-4o retirement; scanned-table checks; MCP resource-guard close-out; optional Awazira extractor
 
 Ships the changes that accumulated on `main` after 1.9.0. Headline: OpenAI retires `gpt-4o` and `gpt-4o-mini` from the API on **2027-01-14** and recommends `gpt-6-luna` as the successor, so the OpenAI provider now defaults to `gpt-6-luna`. Any `pip install pdfmux` before this release would have defaulted to a model that stops working on that date (#67, #69).

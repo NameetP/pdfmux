@@ -208,15 +208,20 @@ def clean_text(raw_text: str) -> str:
     # Latin-specific normalizations — skip if text contains Arabic
     if not has_rtl:
         text = text.replace("\u00fe", "+")  # þ (thorn) → + (common OCR misread)
-        text = text.replace("\u0421", "C")  # С Cyrillic → C Latin
+        # С Cyrillic → C Latin, where it stands alone among Latin text (an OCR or
+        # font mix-up). Inside a Russian word it is the right letter.
+        text = re.sub(r"(?<![\u0400-\u04ff])\u0421(?![\u0400-\u04ff])", "C", text)
         text = text.replace("\u00de", "TH")  # Þ Thorn → TH
         # Remove combining diacritical marks (Latin only — U+0300-036F)
         text = re.sub(r"[\u0300-\u036f]", "", text)
 
-        # Strip accents from Latin chars: é→e, á→a, etc.
+        # Strip accents from Latin chars: é→e, á→a, etc. Latin only: decomposing
+        # other scripts corrupts them. A Hangul syllable falls apart into jamo
+        # (분 → ᄇ ᅮ ᆫ, so a search for the word no longer matches), Japanese
+        # voiced kana lose their mark (が → か) and Cyrillic й becomes и.
         result_chars = []
         for ch in text:
-            if ord(ch) > 127:
+            if ord(ch) > 127 and unicodedata.name(ch, "").startswith("LATIN"):
                 decomposed = unicodedata.normalize("NFD", ch)
                 ascii_part = "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
                 result_chars.append(ascii_part if ascii_part else ch)
