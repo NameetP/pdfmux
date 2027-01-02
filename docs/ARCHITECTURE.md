@@ -41,7 +41,7 @@ pdfmux Python API / CLI / MCP server
     │   ├─ marker.py        Marker neural extractor — academic papers (priority 35)
     │   ├─ tables.py        Docling — 97.9% table accuracy (priority 40)
     │   ├─ opendataloader.py Java-backed reading-order extractor (priority 45)
-    │   └─ llm.py           BYOK vision LLM — Gemini, Gemma 3, Claude, GPT-4o, Ollama, Mistral (priority 50)
+    │   └─ llm.py           BYOK vision LLM — Gemini, Gemma 3, Claude, OpenAI, Ollama, custom OpenAI-compatible (priority 50)
     │
     ├─ providers/
     │   ├─ base.py            LLMProvider protocol + ModelInfo + CostEstimate
@@ -49,7 +49,7 @@ pdfmux Python API / CLI / MCP server
     │   ├─ gemini.py          Gemini 2.5 Flash / Pro
     │   ├─ gemma.py           Gemma 3 27B IT (Gemini OpenAI-compat endpoint, reuses GEMINI_API_KEY)
     │   ├─ claude.py          Claude Sonnet / Opus
-    │   ├─ openai_native.py   GPT-4o family
+    │   ├─ openai_native.py   OpenAI (gpt-6-luna default)
     │   ├─ openai_compatible.py  Mistral + custom OpenAI-compatible APIs
     │   └─ ollama.py          local models
     │

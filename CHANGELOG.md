@@ -10,6 +10,10 @@
 - **`pdfmux convert file.pdf -o newdir/out.md` failed with `FileNotFoundError`** when `newdir` did not exist. The output directory is created.
 - A section that ended exactly at a `---` page separator was reported as running onto the next page (string input to `chunk_by_sections` / `chunk_for_rag`).
 
+### Docs
+
+- README corrected against the code: Awazira extra and diagram entry, OpenAI default `gpt-6-luna` (was "GPT-4o family"), `gemma` in the `--llm-provider` list, real flags for `serve`, `estimate`, `diff` and `bench`, the provider config file pdfmux actually reads (`providers.yaml`), 7 MCP tools, real JSON keys, and sample output taken from the commands. `tests/test_readme_truth.py` now checks the README against the code. `convert --help` lists `gemma` and current model names.
+
 ### Added
 
 - `chunk_by_sections()` and `chunk_for_rag()` accept `pages=[(page_number, text), ...]` (1-indexed) as the source of chunk text and page ranges. `pdfmux.chunking.pages_from_json()` reads that list out of `-f json` output.

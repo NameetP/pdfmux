@@ -153,12 +153,13 @@ def convert(
     llm_provider: str | None = typer.Option(
         None,
         "--llm-provider",
-        help="LLM provider override: gemini, claude, openai, ollama.",
+        help="LLM provider override: gemini, gemma, claude, openai, ollama, "
+        "or a provider defined in providers.yaml.",
     ),
     llm_model: str | None = typer.Option(
         None,
         "--llm-model",
-        help="LLM model override (e.g. gpt-4o-mini, claude-sonnet-4-6-20250514).",
+        help="LLM model override (e.g. gpt-6-luna, claude-sonnet-5).",
     ),
     no_cache: bool = typer.Option(
         False,
