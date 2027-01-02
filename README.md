@@ -12,7 +12,7 @@
 
 **Two jobs, one tool:**
 
-- **Self-healing extraction.** The only PDF extractor that audits its own output. Catches blank pages, scrambled columns, broken tables — re-extracts them with a stronger backend, and flags what it still can't read instead of silently dropping it. So your LLM gets clean data, not silent garbage. Routes each page to the best of 7 built-in extraction backends + BYOK LLM fallback (Gemini / Claude / GPT-4o / Ollama). One CLI. One API. Zero config.
+- **Self-healing extraction.** The only PDF extractor that audits its own output. Catches blank pages, scrambled columns, broken tables — re-extracts them with a stronger backend, and flags what it still can't read instead of silently dropping it. So your LLM gets clean data, not silent garbage. Routes each page to the best of 7 built-in extraction backends + BYOK LLM fallback (Gemini / Gemma 3 / Claude / OpenAI / Ollama). One CLI. One API. Zero config.
 - **[Certify Anything](#certify-anything) — new in v1.8.1.** `pdfmux verify` audits *any* extraction engine's output against the source PDF — Reducto, Mistral OCR, LlamaParse, Docling, your in-house parser — and tells you which pages it silently dropped. Free, MIT, patent-clean.
 
 <p align="center">
@@ -29,7 +29,10 @@ PDF ──> pdfmux router ──> best extractor per page ──> audit ──> 
             ├─ Surya           (heavy OCR fallback)
             ├─ Marker          (academic papers, neural)
             ├─ Mistral OCR     ($0.002/page, 96.6% tables)
-            └─ YOUR LLM        (Gemini / Gemma 3 / Claude / GPT-4o / Ollama / Mistral — BYOK via YAML)
+            └─ YOUR LLM        (Gemini / Gemma 3 / Claude / OpenAI / Ollama, or any OpenAI-compatible API via YAML)
+
+Optional, not auto-routed:
+            Awazira.PDF        (digital text without PyMuPDF; call it with get_extractor("awazira"))
 ```
 
 ## Install
@@ -50,12 +53,15 @@ Other backends, by document type:
 pip install "pdfmux[tables]"          # Docling — table-heavy docs (~500MB)
 pip install "pdfmux[opendataloader]"  # OpenDataLoader — complex layouts (Java 11+)
 pip install "pdfmux[marker]"          # Marker — neural extraction for academic papers
-pip install "pdfmux[llm]"             # Gemini fallback (default LLM)
-pip install "pdfmux[llm-claude]"      # Claude (Sonnet / Opus)
-pip install "pdfmux[llm-openai]"      # GPT-4o family
+pip install "pdfmux[ocr-heavy]"       # Surya — heavy OCR fallback
+pip install "pdfmux[awazira]"         # Awazira.PDF — digital text without PyMuPDF (registered, not auto-routed)
+pip install "pdfmux[llm]"             # Gemini fallback (default LLM, gemini-2.5-flash)
+pip install "pdfmux[llm-claude]"      # Claude (default claude-sonnet-5)
+pip install "pdfmux[llm-openai]"      # OpenAI (default gpt-6-luna) — also the SDK the Gemma provider uses
 pip install "pdfmux[llm-ollama]"      # Ollama (any local model)
 pip install "pdfmux[llm-mistral]"     # Mistral OCR API ($0.002/page)
 pip install "pdfmux[llm-all]"         # all LLM providers (incl. Gemma via Gemini key)
+pip install "pdfmux[serve]"           # `pdfmux serve` MCP server
 pip install "pdfmux[watch]"           # `pdfmux watch <dir>` auto-convert on change
 pip install "pdfmux[all]"             # everything
 ```
@@ -86,8 +92,8 @@ pdfmux convert scan.pdf --llm-provider claude
 # use a built-in or saved profile (invoices, receipts, papers, contracts, bulk-rag)
 pdfmux convert invoice.pdf --profile invoices
 
-# predict cost before running anything
-pdfmux estimate big-report.pdf --llm-provider gemini
+# predict cost before running anything (per provider and model)
+pdfmux estimate big-report.pdf --mode premium
 
 # stream pages as NDJSON as they finish (great for long documents)
 pdfmux stream report.pdf --quality high
@@ -95,7 +101,7 @@ pdfmux stream report.pdf --quality high
 # auto-convert any new PDFs that land in a folder
 pdfmux watch ./inbox/ -o ./output/
 
-# diff two extractions side-by-side
+# extract two PDFs and compare them (pages, chars, headings, table rows, confidence)
 pdfmux diff old.pdf new.pdf
 
 # batch a directory — writes manifest.json with per-doc confidence
@@ -248,7 +254,7 @@ Free tool, no signup: **[app.pdfmux.com/audit](https://app.pdfmux.com/audit)** �
                     ┌────────────────────────────────────────┐
                     │           Quality Auditor               │
                     │                                        │
-                    │   4-signal dynamic confidence scoring   │
+                    │   5-check per-page confidence scoring   │
                     │   per-page: good / bad / empty          │
                     │   if bad -> re-extract with next backend│
                     └────────────────────┬───────────────────┘
@@ -268,7 +274,7 @@ Free tool, no signup: **[app.pdfmux.com/audit](https://app.pdfmux.com/audit)** �
 - **Router, not extractor.** pdfmux does not compete with PyMuPDF or Docling. It picks the best one per page.
 - **Agentic multi-pass.** Extract, audit confidence, re-extract failures with a stronger backend. Bad pages get retried automatically.
 - **Segment-level detection.** Each page is classified by content type (text, tables, images, formulas, headers) before routing.
-- **4-signal confidence.** Dynamic quality scoring from character density, OCR noise ratio, table integrity, and heading structure. Not hardcoded thresholds.
+- **Scored, not assumed.** Every page gets 5 checks: character density, alphabetic ratio, word structure, whitespace sanity, encoding quality (mojibake). LLM output gets its own 4-signal score (text coherence, structure preservation, completeness, consistency with the PyMuPDF text) in place of a fixed number.
 - **Document cache.** Each PDF is opened once, not once per extractor. Shared across the full pipeline.
 - **Data flywheel.** Local telemetry tracks which extractors win per document type. Routing improves with usage.
 
@@ -281,15 +287,17 @@ Free tool, no signup: **[app.pdfmux.com/audit](https://app.pdfmux.com/audit)** �
 | Cost modes | economy / balanced / premium with budget caps | `pdfmux convert file.pdf --mode economy --budget 0.50` |
 | Schema extraction | 5 built-in presets (invoice, receipt, contract, resume, paper) | `pdfmux convert file.pdf --schema invoice` |
 | Profiles | Save and re-use config; built-ins for invoices/receipts/papers/contracts/bulk-rag | `pdfmux convert file.pdf --profile invoices` |
-| BYOK LLM | Gemini, Gemma 3, Claude, GPT-4o, Ollama, Mistral, any OpenAI-compatible API | `pdfmux convert file.pdf --llm-provider claude` |
-| Cost estimate | Predict spend before running | `pdfmux estimate file.pdf --llm-provider gemini` |
+| BYOK LLM | Gemini, Gemma 3, Claude, OpenAI, Ollama, any OpenAI-compatible API; Mistral OCR as an extractor | `pdfmux convert file.pdf --llm-provider claude` |
+| Cost estimate | Predict spend before running, per provider and model | `pdfmux estimate file.pdf` |
 | Streaming output | NDJSON events page-by-page for long docs | `pdfmux stream file.pdf` |
 | Smart cache | Hash-keyed result cache, 30-day TTL, 1 GB LRU | `pdfmux convert file.pdf` (auto), `--no-cache` to bypass |
 | Watch mode | Auto-convert any PDF added to a folder | `pdfmux watch ./inbox/` |
 | OCR review flags | Low-confidence lines, impossible or ambiguous dates, misread numbers, out-of-place table cells; each located on its page | `pdfmux convert scan.pdf -f json` → `review_flags` |
 | Review tracking | Resolve flags once; re-runs show only new ones; export to CSV | `pdfmux review scan ./archive/` |
-| Diff | Compare two extractions | `pdfmux diff a.pdf b.pdf` |
-| Benchmark | Eval all installed extractors against ground truth | `pdfmux benchmark` |
+| Diff | Extract two PDFs and compare them | `pdfmux diff a.pdf b.pdf` |
+| Benchmark | Eval installed extractors against ground truth, or time them on one PDF | `pdfmux benchmark`, `pdfmux bench file.pdf` |
+| Analyze | Per-page type, quality and char count before converting | `pdfmux analyze file.pdf` |
+| Audit your extractor | Compare your current extractor's text with pdfmux across a folder; flag low overlap or low confidence | `pdfmux audit --against out.csv --on ./pdfs/` |
 | Doctor | Show installed backends, coverage gaps, recommendations | `pdfmux doctor` |
 | MCP server | AI agents read PDFs via stdio or HTTP | `pdfmux serve` |
 | Batch processing | Convert entire directories | `pdfmux convert ./docs/` |
@@ -308,78 +316,159 @@ Options:
   -f, --format FORMAT        markdown | json | csv | llm (default: markdown)
   -q, --quality QUALITY      fast | standard | high (default: standard)
   -s, --schema SCHEMA        JSON schema file or preset (invoice, receipt, contract, resume, paper)
-  --chunk                    Output RAG-ready chunks
+  --chunk                    Output RAG-ready chunks (each with its 1-indexed page range)
   --max-tokens N             Max tokens per chunk (default: 500)
+  --overlap N                Token overlap between adjacent chunks (default: 50)
   --mode MODE                economy | balanced | premium (default: balanced)
   --budget AMOUNT            Max spend per document in USD
-  --llm-provider PROVIDER    LLM backend: gemini | claude | openai | ollama
+  --llm-provider PROVIDER    LLM backend: gemini | gemma | claude | openai | ollama,
+                             or a provider you defined in providers.yaml
+  --llm-model MODEL          Model override (e.g. gpt-6-luna, claude-sonnet-5)
+  --profile NAME             Apply a saved profile (explicit flags win)
+  --min-confidence N         Flag documents below this confidence (default: 0.75)
+  --strict / --no-strict     Exit 3 if any document is below --min-confidence (default: --strict)
+  --no-cache                 Do not read or write the result cache for this run
+  --clear-cache              Wipe the result cache before extracting
   --confidence               Include confidence score in output
   --stdout                   Print to stdout instead of file
 ```
+
+A directory input converts every `*.pdf` in it and writes `manifest.json` (per-document
+confidence, extractor, page count, cost) next to the outputs. A missing output directory
+is created.
 
 ### `pdfmux serve`
 
 Start the MCP server for AI agent integration.
 
 ```bash
-pdfmux serve              # stdio mode (Claude Desktop, Cursor)
-pdfmux serve --http 8080  # HTTP mode
+pdfmux serve                     # stdio mode (Claude Desktop, Cursor)
+pdfmux serve --http --port 8080  # Streamable HTTP mode (default port 8000, binds 127.0.0.1)
 ```
 
 ### `pdfmux doctor`
 
+Output on a core install (`pip install pdfmux`, nothing else):
+
 ```bash
 pdfmux doctor
-# ┌──────────────────┬─────────────┬─────────┬──────────────────────────────────┐
-# │ Extractor        │ Status      │ Version │ Install                          │
-# ├──────────────────┼─────────────┼─────────┼──────────────────────────────────┤
-# │ PyMuPDF          │ installed   │ 1.25.3  │                                  │
-# │ OpenDataLoader   │ installed   │ 0.3.1   │                                  │
-# │ RapidOCR         │ installed   │ 3.0.6   │                                  │
-# │ Docling          │ missing     │ --      │ pip install pdfmux[tables]       │
-# │ Surya            │ missing     │ --      │ pip install pdfmux[ocr-heavy]    │
-# │ LLM (Gemini)     │ configured  │ --      │ GEMINI_API_KEY set               │
-# └──────────────────┴─────────────┴─────────┴──────────────────────────────────┘
+# ┏━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+# ┃ Extractor       ┃ Status       ┃ Version    ┃ Install                            ┃
+# ┡━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+# │ PyMuPDF         │ ✓ installed  │ 1.28.2     │                                    │
+# │ pymupdf4llm     │ ✓ installed  │ 0.3.4      │                                    │
+# │ OpenDataLoader  │ ✗ missing    │ —          │ pip install pdfmux[opendataloader] │
+# │ Awazira.PDF     │ ✗ missing    │ —          │ pip install pdfmux[awazira]        │
+# │ Docling         │ ✗ missing    │ —          │ pip install pdfmux[tables]         │
+# │ RapidOCR        │ ✗ missing    │ —          │ pip install pdfmux[ocr]            │
+# │ Surya OCR       │ ✗ missing    │ —          │ pip install pdfmux[ocr-heavy]      │
+# │ Marker          │ ✗ missing    │ —          │ pip install pdfmux[marker]         │
+# │ Mistral OCR SDK │ ✗ missing    │ —          │ pip install pdfmux[llm-mistral]    │
+# │ Gemini Flash    │ ✗ missing    │ —          │ pip install pdfmux[llm]            │
+# └─────────────────┴──────────────┴────────────┴────────────────────────────────────┘
 ```
 
-### `pdfmux benchmark`
+It then lists each LLM provider (SDK, API key, default model), coverage by document type,
+and recommendations. `pdfmux doctor --check ./docs/` samples a directory and names the
+extras that batch needs.
+
+### `pdfmux bench` and `pdfmux benchmark`
+
+`pdfmux bench <file>` runs every installed extractor on one PDF:
 
 ```bash
-pdfmux benchmark report.pdf
-# ┌──────────────────┬────────┬────────────┬─────────────┬──────────────────────┐
-# │ Extractor        │   Time │ Confidence │      Output │ Status               │
-# ├──────────────────┼────────┼────────────┼─────────────┼──────────────────────┤
-# │ PyMuPDF          │  0.02s │        95% │ 3,241 chars │ all pages good       │
-# │ Multi-pass       │  0.03s │        95% │ 3,241 chars │ all pages good       │
-# │ RapidOCR         │  4.20s │        88% │ 2,891 chars │ ok                   │
-# │ OpenDataLoader   │  0.12s │        97% │ 3,310 chars │ best                 │
-# └──────────────────┴────────┴────────────┴─────────────┴──────────────────────┘
+pdfmux bench report.pdf
+# ┏━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┓
+# ┃ Extractor        ┃       Time ┃   Confidence ┃      Output ┃ Status           ┃
+# ┡━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━┩
+# │ PyMuPDF          │      0.09s │         100% │ 3,146 chars │ ✓                │
+# │ Multi-pass       │      0.00s │         100% │ 3,129 chars │ ✓ all pages good │
+# │ OpenDataLoader   │          — │            — │           — │ not installed    │
+# │ Docling          │          — │            — │           — │ not installed    │
+# │ RapidOCR         │          — │            — │           — │ not installed    │
+# │ Surya OCR        │          — │            — │           — │ not installed    │
+# │ LLM Vision       │          — │            — │           — │ not installed    │
+# └──────────────────┴────────────┴──────────────┴─────────────┴──────────────────┘
 ```
+
+`pdfmux benchmark` takes no file. It scores extractors against ground truth
+(`--dataset DIR` of PDFs with `.gt.md` files, default: the built-in dataset;
+`--extractor NAME` for one extractor; `--output PATH` for the results JSON).
 
 ### `pdfmux estimate`
 
-Predict spend (and which backends will run) before processing.
+Per-page and total cost for every provider and model, before processing. The only
+option is `--mode economy | balanced | premium`.
 
 ```bash
-pdfmux estimate report.pdf --quality high --llm-provider gemini
-# Pages       : 47
-# Extractors  : pymupdf4llm + gemini-2.5-flash on 9 pages
-# Estimated   : $0.0234
-# Cache hit?  : no  (first run for this file)
+pdfmux estimate report.pdf
+# report.pdf — 3 pages, mode=balanced
+#
+# Provider   Model              Per page   Total (0 LLM pages)
+# claude     claude-sonnet-5     $0.0129               $0.0000
+# claude     claude-haiku-4-5    $0.0129               $0.0000
+# gemini     gemini-2.5-flash    $0.0004               $0.0000
+# gemini     gemini-2.5-pro      $0.0004               $0.0000
+# gemma      gemma-3-27b-it      $0.0002               $0.0000
+# gemma      gemma-3-12b-it      $0.0002               $0.0000
+# openai     gpt-6-luna          $0.0003               $0.0000
+# openai     gpt-4o              $0.0003               $0.0000
+# openai     gpt-4o-mini         $0.0003               $0.0000
+#
+# Router-estimated total (current mode): $0.0000
 ```
+
+The per-page figure is one estimate per provider, priced at its default model, so two
+models of the same provider show the same number. The OpenAI figure uses the verified
+`gpt-6-luna` rate with an image-token count that has not been recalibrated for that model.
 
 ### `pdfmux stream`
 
 Emit NDJSON events as pages complete — useful for very long PDFs and live UIs.
+`page_num` is 0-indexed.
 
 ```bash
-pdfmux stream long.pdf --quality high
-# {"event":"classified","page_count":312,"plan":"pymupdf+gemini-fallback"}
-# {"event":"page","page_num":0,"confidence":0.97,"chars":1842}
-# {"event":"page","page_num":1,"confidence":0.92,"chars":1611,"ocr":true}
+pdfmux stream long.pdf --quality fast
+# {"type": "classified", "data": {"page_count": 3, "page_types": ["digital", "digital", "digital"]}}
+# {"type": "page", "data": {"page_num": 0, "text": "# Section 1 Heading\n\n...", ...}}
+# {"type": "page", "data": {"page_num": 1, "text": "# Section 2 Heading\n\n...", ...}}
 # ...
-# {"event":"complete","confidence":0.94,"cost_usd":0.0712}
+# {"type": "complete", "data": {"total_confidence": 1.0, "ocr_pages": [], "extractor_used": "pymupdf4llm", "warnings": [], "page_count": 3}}
 ```
+
+`-o FILE` writes the NDJSON to a file instead of stdout.
+
+### `pdfmux analyze`
+
+Per-page breakdown without writing any output.
+
+```bash
+pdfmux analyze report.pdf
+# report.pdf — 3 pages
+#
+#   Page   Type      Quality                   Chars
+#      1   digital   good → fast extraction    1,041
+#      2   digital   good → fast extraction    1,041
+#      3   digital   good → fast extraction    1,041
+#
+#   Confidence: 100%
+#   Extractor:  pymupdf4llm
+```
+
+### `pdfmux audit`
+
+Runs pdfmux on the PDFs your existing extractor already processed and compares the two
+texts per document (word-set Jaccard overlap). Low overlap or low pdfmux confidence is
+marked `review`.
+
+```bash
+# --against: CSV with columns (filename, text), or a JSON object {filename: text}
+pdfmux audit --against ./my-extractor-out.csv --on ./pdfs/ -o audit.csv
+```
+
+The CSV has `filename, my_extractor_chars, pdfmux_chars, jaccard_overlap,
+pdfmux_confidence, recommendation`. Defaults: `--overlap-threshold 0.70`,
+`--confidence-threshold 0.50`, output `./audit-report.csv`.
 
 ### `pdfmux watch`
 
@@ -391,10 +480,12 @@ pdfmux watch ./inbox/ -o ./output/ --profile bulk-rag
 
 ### `pdfmux diff`
 
-Side-by-side extraction comparison (quality, content, cost).
+Extracts two PDFs and compares page count, total chars, headings, table rows,
+confidence and extractor, then lists heading differences.
 
 ```bash
-pdfmux diff a.pdf b.pdf --quality standard
+pdfmux diff a.pdf b.pdf                  # table (default)
+pdfmux diff a.pdf b.pdf --format unified # unified text diff
 ```
 
 ### `pdfmux profiles`
@@ -404,11 +495,11 @@ common shapes; save your own for project defaults.
 
 ```bash
 pdfmux profiles list
-# invoices    quality=standard, schema=invoice, format=json
-# receipts    quality=fast,     schema=receipt, format=json
-# papers      quality=high,     chunk=true, max_tokens=500
-# contracts   quality=high,     schema=contract
-# bulk-rag    quality=standard, format=llm, chunk=true
+# bulk-rag    chunk=True, format=llm, max_tokens=500, mode=economy, overlap=50, quality=standard
+# contracts   confidence=True, format=markdown, mode=premium, quality=high
+# invoices    confidence=True, format=json, mode=balanced, quality=high, schema=invoice
+# papers      chunk=True, format=llm, max_tokens=800, mode=balanced, overlap=80, quality=high
+# receipts    confidence=True, format=json, mode=economy, quality=standard, schema=receipt
 
 pdfmux profiles show invoices
 pdfmux profiles save my-default --quality high --format llm --chunk
@@ -436,9 +527,10 @@ text = pdfmux.extract_text("report.pdf", quality="high")    # LLM-assisted
 data = pdfmux.extract_json("report.pdf")
 # data["page_count"]   -> 12
 # data["confidence"]   -> 0.91
-# data["ocr_pages"]    -> [2, 5, 8]
-# data["pages"][0]["key_values"]  -> [{"key": "Date", "value": "2026-02-28"}]
-# data["pages"][0]["tables"]      -> [{"headers": [...], "rows": [...]}]
+# data["ocr_pages"]    -> [2, 5, 8]          # 0-indexed
+# data["pages"][0]     -> {"page": 1, "text": "...", "ocr": False}   # "page" is 1-indexed
+# data["key_values"]   -> [{"key": "Date", "value": "2026-02-28", "page": 1}]   # when found
+# data["tables"]       -> [{"page": 1, "headers": [...], "rows": [...]}]        # when found
 ```
 
 ### RAG chunking
@@ -447,7 +539,12 @@ data = pdfmux.extract_json("report.pdf")
 chunks = pdfmux.chunk("report.pdf", max_tokens=500)
 for c in chunks:
     print(f"{c['title']}: {c['tokens']} tokens (pages {c['page_start']}-{c['page_end']})")
+
+sections = pdfmux.load_llm_context("report.pdf")   # one chunk per heading, no token limit
 ```
+
+`page_start` and `page_end` are 1-indexed and inclusive. A section that is split to fit
+`max_tokens` reports the pages of each part, not of the whole section.
 
 ### Schema-guided extraction
 
@@ -540,33 +637,61 @@ Or via Claude Code:
 claude mcp add pdfmux -- npx -y pdfmux-mcp
 ```
 
-Tools exposed: `convert_pdf`, `analyze_pdf`, `extract_structured`,
-`extract_streaming`, `get_pdf_metadata`, `batch_convert`.
+Tools exposed (7): `convert_pdf`, `analyze_pdf`, `extract_structured`,
+`extract_streaming`, `get_pdf_metadata`, `batch_convert`, `verify_extraction`.
 
 ## BYOK LLM Configuration
 
-pdfmux supports any LLM via 5 lines of YAML. Bring your own keys -- nothing leaves your machine unless you configure it to.
+Bring your own keys. Nothing leaves your machine unless you set a key.
+
+Built-in providers need an API key in the environment and nothing else:
+
+```bash
+export GEMINI_API_KEY=...       # gemini and gemma (GOOGLE_API_KEY also works)
+export ANTHROPIC_API_KEY=...    # claude
+export OPENAI_API_KEY=...       # openai
+export MISTRAL_API_KEY=...      # Mistral OCR extractor
+
+pdfmux convert scan.pdf --llm-provider claude --llm-model claude-sonnet-5
+# same thing through the environment:
+PDFMUX_LLM_PROVIDER=claude PDFMUX_LLM_MODEL=claude-sonnet-5 pdfmux convert scan.pdf
+```
+
+With no `--llm-provider`, pdfmux uses the first built-in provider that has its SDK and
+key, in this order: gemini, gemma, claude, openai, ollama. Ollama has no default model:
+set `PDFMUX_LLM_MODEL` (and `OLLAMA_BASE_URL` if it is not `http://localhost:11434`).
+
+Any other OpenAI-compatible endpoint is a few lines of YAML (needs PyYAML and the
+`openai` SDK: `pip install "pdfmux[llm-openai]" pyyaml`). pdfmux reads the first file
+that exists of `$PDFMUX_CONFIG`, `./.pdfmux.yaml`, `~/.pdfmux/providers.yaml`:
 
 ```yaml
-# ~/.pdfmux/llm.yaml
-provider: claude          # gemini | claude | openai | ollama | any OpenAI-compatible
-model: claude-sonnet-4-20250514
-api_key: ${ANTHROPIC_API_KEY}
-base_url: https://api.anthropic.com  # optional, for custom endpoints
-max_cost_per_page: 0.02   # budget cap
+# ~/.pdfmux/providers.yaml
+providers:
+  kimi:                                  # then: --llm-provider kimi
+    type: openai_compatible
+    base_url: https://api.moonshot.cn/v1
+    api_key_env: KIMI_API_KEY            # name of the env var that holds the key
+    models:
+      - id: moonshot-v1-128k
+        supports_vision: true
+        input_cost_per_mtok: 0.8
+        output_cost_per_mtok: 0.8
 ```
+
+Cap spend per document with `--budget 0.50`.
 
 Supported providers:
 
-| Provider | Models | Local? | Cost |
-|----------|--------|--------|------|
-| Gemini | 2.5 Flash, 2.5 Pro | No | ~$0.01/page |
-| Gemma 3 | 27B IT, 12B IT (great for Arabic) | No (via Gemini key) | ~$0.0002/page |
-| Claude | Sonnet, Opus | No | ~$0.015/page |
-| GPT-4o | GPT-4o, GPT-4o-mini | No | ~$0.01/page |
-| Mistral | `mistral-ocr-latest` | No | $0.002/page |
-| Ollama | Any local model | Yes | Free |
-| Custom | Any OpenAI-compatible API | Configurable | Varies |
+| Provider | `--llm-provider` | Models in code | Local? | Est. cost/page (`pdfmux estimate`) |
+|----------|------------------|----------------|--------|------------------------------------|
+| Gemini | `gemini` | `gemini-2.5-flash` (default), `gemini-2.5-pro` | No | $0.0004 |
+| Gemma 3 | `gemma` | `gemma-3-27b-it` (default), `gemma-3-12b-it` (good for Arabic) | No (via Gemini key) | $0.0002 |
+| Claude | `claude` | `claude-sonnet-5` (default), `claude-haiku-4-5` | No | $0.0129 |
+| OpenAI | `openai` | `gpt-6-luna` (default); `gpt-4o`, `gpt-4o-mini` until OpenAI retires them on 2027-01-14 | No | $0.0003 |
+| Ollama | `ollama` | Any local model (`PDFMUX_LLM_MODEL`) | Yes | Free |
+| Custom | name from YAML | Any OpenAI-compatible API | Configurable | Varies |
+| Mistral OCR | extractor, not an LLM provider | `mistral-ocr-latest` (`PDFMUX_MISTRAL_MODEL`) | No | $0.002 |
 
 Every provider's `extract_page()` is wrapped in `@with_retry(max_attempts=3,
 backoff_base=2.0)`, which honors `Retry-After` headers on 429s and skips
@@ -654,14 +779,14 @@ Full per-document scores: the [200-PDF head-to-head](https://pdfmux.com/blog/pdf
 ## Smart Result Cache
 
 Re-running the same extraction is instant. pdfmux hashes every input PDF
-(SHA-256) and keys results on `(file_hash, quality, format, schema)`. Cache
+(SHA-256) and keys results on `(file_hash, quality, format, schema, pdfmux version)`. Cache
 files live under `~/.cache/pdfmux/results/`, expire after 30 days, and are
 LRU-evicted at 1 GB.
 
 ```bash
 pdfmux convert big-report.pdf            # first run: 14.2s
 pdfmux convert big-report.pdf            # cache hit: 0.05s
-pdfmux convert big-report.pdf --no-cache # bypass cache (still writes back)
+pdfmux convert big-report.pdf --no-cache # bypass cache (no read, no write)
 pdfmux convert big-report.pdf --clear-cache  # purge and re-run
 ```
 
@@ -671,7 +796,7 @@ and JSON for the same document for free after the first extraction.
 
 ## Confidence Scoring
 
-Every result includes a 4-signal confidence score:
+Every result includes a confidence score, built from 5 checks on every page:
 
 - **95-100%** -- clean digital text, fully extractable
 - **80-95%** -- good extraction, minor OCR noise on some pages
@@ -766,7 +891,7 @@ cd pdfmux
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-pytest              # 659 tests
+pytest
 ruff check src/ tests/
 ruff format src/ tests/
 ```

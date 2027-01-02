@@ -41,7 +41,7 @@ pdfmux Python API / CLI / MCP server
     │   ├─ marker.py        Marker neural extractor — academic papers (priority 35)
     │   ├─ tables.py        Docling — 97.9% table accuracy (priority 40)
     │   ├─ opendataloader.py Java-backed reading-order extractor (priority 45)
-    │   └─ llm.py           BYOK vision LLM — Gemini, Gemma 3, Claude, GPT-4o, Ollama, Mistral (priority 50)
+    │   └─ llm.py           BYOK vision LLM — Gemini, Gemma 3, Claude, OpenAI, Ollama, custom OpenAI-compatible (priority 50)
     │
     ├─ providers/
     │   ├─ base.py            LLMProvider protocol + ModelInfo + CostEstimate
@@ -49,7 +49,7 @@ pdfmux Python API / CLI / MCP server
     │   ├─ gemini.py          Gemini 2.5 Flash / Pro
     │   ├─ gemma.py           Gemma 3 27B IT (Gemini OpenAI-compat endpoint, reuses GEMINI_API_KEY)
     │   ├─ claude.py          Claude Sonnet / Opus
-    │   ├─ openai_native.py   GPT-4o family
+    │   ├─ openai_native.py   OpenAI (gpt-6-luna default)
     │   ├─ openai_compatible.py  Mistral + custom OpenAI-compatible APIs
     │   └─ ollama.py          local models
     │
@@ -264,7 +264,7 @@ Key design decision: **graphical PDFs with false-positive table detection skip D
 Splits extracted Markdown into chunks at heading boundaries for LLM consumption.
 
 **Strategy:**
-1. Build page offset map from `\n\n---\n\n` separators
+1. Build page offset map from the real per-page text the pipeline passes in (`pages=[(page_number, text), ...]`). A bare string is split on `\n\n---\n\n` separators when present, else it is one page
 2. Find all ATX headings (`^#{1,6} `) as section boundaries
 3. Map each section to `page_start`/`page_end` via character offsets
 4. No headings → fall back to one chunk per page with title "Page N"

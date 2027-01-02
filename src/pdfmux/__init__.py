@@ -187,7 +187,8 @@ def load_llm_context(
 
     Returns:
         List of chunk dicts, each with: title, text, page_start,
-        page_end, tokens, confidence.
+        page_end, tokens, confidence. ``page_start`` and ``page_end``
+        are 1-indexed page numbers, inclusive.
 
     Raises:
         FileError: If the file doesn't exist or isn't a PDF.
@@ -230,7 +231,9 @@ def chunk(
 
     Returns:
         List of chunk dicts, each with: index, title, text,
-        page_start, page_end, tokens, confidence.
+        page_start, page_end, tokens, confidence. ``page_start`` and
+        ``page_end`` are 1-indexed page numbers, inclusive, of the chunk's
+        own content (the overlap prefix is not counted).
 
     Example::
 
@@ -239,18 +242,13 @@ def chunk(
         for c in chunks:
             print(f"[{c['tokens']} tok] {c['title']}")
     """
-    from pdfmux.chunking import chunk_for_rag
+    from pdfmux.chunking import RAG_SOURCE_FORMAT, chunk_result_for_rag
     from pdfmux.pipeline import process
 
-    result = process(file_path=path, output_format="markdown", quality=quality)
+    # Per-page output: the Markdown string has no page boundaries to chunk on.
+    result = process(file_path=path, output_format=RAG_SOURCE_FORMAT, quality=quality)
 
-    chunks = chunk_for_rag(
-        result.text,
-        confidence=result.confidence,
-        max_tokens=max_tokens,
-        overlap_tokens=overlap,
-        extractor=result.extractor_used,
-    )
+    chunks = chunk_result_for_rag(result, max_tokens=max_tokens, overlap_tokens=overlap)
 
     return [
         {

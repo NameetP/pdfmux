@@ -132,6 +132,9 @@ class ConversionResult:
     ocr_pages: list[int] = field(default_factory=list)
     # OCR readings to check against the original page (ReviewFlag.to_dict() entries).
     review_flags: list[dict] = field(default_factory=list)
+    # Summed per-page extractor cost (0.0 for the local extractors). Same name as
+    # DocumentResult.total_cost_usd; the batch manifest reads it per document.
+    total_cost_usd: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -409,8 +412,9 @@ def process(
     # (every page, including empty ones) rather than re-splitting the joined blob
     # — the merge above uses "\n\n" and drops empty pages, so a re-split cannot
     # recover page boundaries or indices.
+    # LLM chunks need the same thing to report the page range of each chunk.
     page_entries: list[dict] | None = None
-    if fmt == OutputFormat.JSON:
+    if fmt in (OutputFormat.JSON, OutputFormat.LLM):
         _ocr_set = set(ocr_pages or [])
         page_entries = [
             {
@@ -462,6 +466,7 @@ def process(
         classification=classification,
         ocr_pages=ocr_pages,
         review_flags=review_flags,
+        total_cost_usd=sum(p.cost_usd for p in pages),
     )
 
     # Persist to the smart cache for next time.
@@ -1474,6 +1479,7 @@ def _format_output(
             confidence=confidence,
             extractor=extractor,
             ocr_applied=bool(ocr_pages),
+            page_entries=page_entries,
         )
 
     if output_format == OutputFormat.CSV:
