@@ -225,6 +225,8 @@ def _dict_to_result(data: dict[str, Any]) -> Any:
         classification=classification,
         ocr_pages=list(data.get("ocr_pages") or []),
         review_flags=list(data.get("review_flags") or []),
+        # Entries written before this field existed have no cost recorded.
+        total_cost_usd=float(data.get("total_cost_usd") or 0.0),
     )
 
 

@@ -1688,6 +1688,12 @@ def _convert_file(
         transient=True,
     ) as progress:
         progress.add_task(f"Converting {input_path.name}...", total=None)
+        if chunk_mode:
+            # Chunks are built from per-page text so each one reports its real
+            # pages; --format does not apply to the .chunks.json output.
+            from pdfmux.chunking import RAG_SOURCE_FORMAT
+
+            fmt = RAG_SOURCE_FORMAT
         result = process(
             file_path=input_path,
             output_format=fmt,
@@ -1701,15 +1707,9 @@ def _convert_file(
     if chunk_mode:
         import json
 
-        from pdfmux.chunking import chunk_for_rag
+        from pdfmux.chunking import chunk_result_for_rag
 
-        chunks = chunk_for_rag(
-            result.text,
-            confidence=result.confidence,
-            max_tokens=max_tokens,
-            overlap_tokens=overlap_tokens,
-            extractor=result.extractor_used,
-        )
+        chunks = chunk_result_for_rag(result, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
 
         chunk_output = {
             "source": str(input_path),
@@ -1738,6 +1738,7 @@ def _convert_file(
             sys.stdout.write(output_text)
             sys.stdout.write("\n")
         else:
+            output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(output_text, encoding="utf-8")
             console.print(
                 f"[green]✓[/green] {input_path.name} → {output.name} "
@@ -1752,6 +1753,7 @@ def _convert_file(
         sys.stdout.write(result.text)
         sys.stdout.write("\n")
     else:
+        output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(result.text, encoding="utf-8")
 
         conf = result.confidence
@@ -2154,6 +2156,11 @@ def watch(
             effective_format = format
             if schema and format == "markdown":
                 effective_format = "json"
+            if chunk:
+                # Chunks are built from per-page text (real page ranges).
+                from pdfmux.chunking import RAG_SOURCE_FORMAT
+
+                effective_format = RAG_SOURCE_FORMAT
 
             from pdfmux.pipeline import process
 
@@ -2167,15 +2174,9 @@ def watch(
             if chunk:
                 import json
 
-                from pdfmux.chunking import chunk_for_rag
+                from pdfmux.chunking import chunk_result_for_rag
 
-                chunks = chunk_for_rag(
-                    result.text,
-                    confidence=result.confidence,
-                    max_tokens=max_tokens,
-                    overlap_tokens=overlap,
-                    extractor=result.extractor_used,
-                )
+                chunks = chunk_result_for_rag(result, max_tokens=max_tokens, overlap_tokens=overlap)
                 payload = {
                     "source": str(pdf_path),
                     "total_chunks": len(chunks),

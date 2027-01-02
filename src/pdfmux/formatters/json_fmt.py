@@ -124,6 +124,7 @@ def format_llm(
     *,
     extractor: str = "",
     ocr_applied: bool = False,
+    page_entries: list[dict] | None = None,
 ) -> str:
     """Format extracted text as LLM-ready chunked JSON.
 
@@ -136,17 +137,31 @@ def format_llm(
         confidence: Document-level confidence score.
         extractor: Name of the extractor used.
         ocr_applied: Whether OCR was used on any page.
+        page_entries: True per-page structures from the pipeline, each a dict
+            with ``page`` (1-indexed) and ``text``. When supplied, chunks are
+            built from these and ``page_start``/``page_end`` are the real
+            pages. ``text`` has no page boundaries (pages are joined with a
+            blank line), so without this every chunk would report page 1.
 
     Returns:
-        JSON string with chunked structure.
+        JSON string with chunked structure. ``page_start`` and ``page_end``
+        are 1-indexed and inclusive.
     """
     from pdfmux.chunking import chunk_by_sections
+
+    pages = None
+    if page_entries is not None:
+        pages = [
+            (int(p.get("page", i + 1)), _CONTROL_CHAR_RE.sub("", p.get("text", "")))
+            for i, p in enumerate(page_entries)
+        ]
 
     chunks = chunk_by_sections(
         text,
         confidence=confidence,
         extractor=extractor,
         ocr_applied=ocr_applied,
+        pages=pages,
     )
 
     output = {

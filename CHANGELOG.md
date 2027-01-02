@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`pdfmux convert <directory>` crashed after the first file** with `AttributeError: 'ConversionResult' object has no attribute 'total_cost_usd'`. The batch manifest read a field that only `DocumentResult` had. `ConversionResult` now carries `total_cost_usd` (the sum of per-page extractor cost), so every PDF in the directory is converted and `manifest.json` is written. Results read back from the cache keep the field; entries cached by 1.10.0 read as `0.0`.
+- **Chunk page ranges were 1 for every chunk.** `load_llm_context()`, `chunk()`, `-f llm`, `convert --chunk` and `watch --chunk` reported `page_start` = `page_end` = 1 regardless of where the text was. The chunker looked for a `---` page separator, but the pipeline joins pages with a blank line. Chunks are now built from the real per-page text. `page_start` / `page_end` stay 1-indexed and inclusive. When a section is split to fit `max_tokens`, each part reports the pages of its own text; the overlap prefix is not counted.
+- **`convert --chunk -f json` (or `-f llm`) chunked the JSON document** instead of the extracted text. `--chunk` now always chunks the page text.
+- **`pdfmux convert file.pdf -o newdir/out.md` failed with `FileNotFoundError`** when `newdir` did not exist. The output directory is created.
+- A section that ended exactly at a `---` page separator was reported as running onto the next page (string input to `chunk_by_sections` / `chunk_for_rag`).
+
+### Added
+
+- `chunk_by_sections()` and `chunk_for_rag()` accept `pages=[(page_number, text), ...]` (1-indexed) as the source of chunk text and page ranges. `pdfmux.chunking.pages_from_json()` reads that list out of `-f json` output.
+
 ## 1.10.0 (2026-12-24) — gpt-6-luna default ahead of gpt-4o retirement; scanned-table checks; MCP resource-guard close-out; optional Awazira extractor
 
 Ships the changes that accumulated on `main` after 1.9.0. Headline: OpenAI retires `gpt-4o` and `gpt-4o-mini` from the API on **2027-01-14** and recommends `gpt-6-luna` as the successor, so the OpenAI provider now defaults to `gpt-6-luna`. Any `pip install pdfmux` before this release would have defaulted to a model that stops working on that date (#67, #69).

@@ -264,7 +264,7 @@ Key design decision: **graphical PDFs with false-positive table detection skip D
 Splits extracted Markdown into chunks at heading boundaries for LLM consumption.
 
 **Strategy:**
-1. Build page offset map from `\n\n---\n\n` separators
+1. Build page offset map from the real per-page text the pipeline passes in (`pages=[(page_number, text), ...]`). A bare string is split on `\n\n---\n\n` separators when present, else it is one page
 2. Find all ATX headings (`^#{1,6} `) as section boundaries
 3. Map each section to `page_start`/`page_end` via character offsets
 4. No headings → fall back to one chunk per page with title "Page N"
